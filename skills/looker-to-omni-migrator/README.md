@@ -96,7 +96,8 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | `${field}`, `${view.field}` | unchanged |
 | `dimension_group` with `convert_tz: no` | dimension with `convert_tz: false` |
 | `derived_table: { sql: ... }` | `{view}.query.view` with `sql:` |
-| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at a view with a literal `sql_table_name` | the table name, verbatim; blocked when the view is a derived table, is not found or has a templated table name |
+| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at a view with a literal `sql_table_name` | the table name, verbatim; blocked when the view is not found or has a templated table name |
+| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at another derived table | `${view}`, which Omni compiles to a CTE named after that view |
 | SQL comment that holds Liquid (`-- {% if %} ...`) | removed from the SQL and listed in the report |
 | `derived_table: { explore_source: ... }` | `{view}.query.view` with `query:` |
 | `filter:`, `parameter:` | filter-only field under the view's `filters:` key (`allowed_value` becomes `suggestion_list`, `default_value` becomes `default_filter`) |

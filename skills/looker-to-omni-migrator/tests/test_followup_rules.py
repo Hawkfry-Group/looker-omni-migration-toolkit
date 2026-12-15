@@ -616,6 +616,17 @@ view: order_facts {
 
 view: order_facts_child { extends: [order_facts] }
 
+view: fact_template {
+  extension: required
+  derived_table: { sql: SELECT 1 AS id ;; }
+}
+
+view: order_facts_by_hand { derived_table: { sql: SELECT {% if a %} 1 {% endif %} AS id ;; } }
+
+view: order_totals { derived_table: { sql: SELECT * FROM ${order_facts.SQL_TABLE_NAME} f ;; } }
+
+view: store_facts { derived_table: { sql: SELECT id FROM retail.stores ;; } }
+
 view: regional { sql_table_name: shop.{{ _user_attributes['region'] }}_orders ;; }
 
 view: constant_table { sql_table_name: "@{schema}.orders" ;; }
@@ -667,13 +678,12 @@ view: summary {
                                "WHERE {{# summary.period.filter }} created_at {{/ summary.period.filter }}")
 
     @pytest.mark.parametrize('name, case', [
-        ("order_facts", "is itself a derived table"),
-        ("order_facts_child", "is itself a derived table"),
+        ("fact_template", "is a derived table with no query view of its own"),
         ("ghost", "was not found under --looker-repo"),
         ("regional", "is templated"),
         ("constant_table", "is templated"),
         ("no_table", "has no `sql_table_name`"),
-        ("summary", "is itself a derived table"),
+        ("summary", "reads its own derived table"),
     ])
     def test_other_references_stay_blocked_and_say_why(self, tmp_path, name, case):
         result, _, _ = table_view(tmp_path, f"SELECT id FROM ${{{name}.SQL_TABLE_NAME}}", expect_success=False)
@@ -682,11 +692,30 @@ view: summary {
         assert f"${{{name}.SQL_TABLE_NAME}}" in result.error_message and case in result.error_message
         assert not (tmp_path / "out").exists()
 
+    @pytest.mark.parametrize('name', ["order_facts", "order_facts_child", "order_totals"])
+    def test_derived_table_is_read_by_its_view_name(self, tmp_path, name):
+        result, view, report = table_view(
+            tmp_path, f"SELECT f.id FROM ${{{name}.SQL_TABLE_NAME}} f JOIN ${{orders.SQL_TABLE_NAME}} o ON f.id = o.id")
+        assert ' '.join(view['sql'].split()) == f"SELECT f.id FROM ${{{name}}} f JOIN shop.orders o ON f.id = o.id"
+        assert "Derived Tables Read By This One" in report and f"Migrate these views too ({name})" in report
+        assert not any("not converted automatically" in issue for issue in result.issues)
+
+    def test_schema_comes_from_the_inner_derived_table(self, tmp_path):
+        _, view, _ = table_view(tmp_path, "SELECT s.id FROM ${store_facts.SQL_TABLE_NAME} s")
+        assert view['schema'] == 'retail'
+
+    def test_inner_derived_table_that_needs_a_person_is_reported(self, tmp_path):
+        result, view, report = table_view(tmp_path, "SELECT id FROM ${order_facts_by_hand.SQL_TABLE_NAME}")
+        # The reference is right whoever writes the inner view
+        assert "${order_facts_by_hand}" in view['sql']
+        assert any("order_facts_by_hand" in issue and "{% if %}" in issue for issue in result.issues)
+        assert "Derived Tables To Write By Hand" in report
+
     def test_one_blocked_reference_blocks_the_view(self, tmp_path):
         result, _, _ = table_view(
-            tmp_path, "SELECT 1 FROM ${orders.SQL_TABLE_NAME} JOIN ${order_facts.SQL_TABLE_NAME} USING (id)",
+            tmp_path, "SELECT 1 FROM ${orders.SQL_TABLE_NAME} JOIN ${regional.SQL_TABLE_NAME} USING (id)",
             expect_success=False)
-        assert not result.success and "order_facts" in result.error_message
+        assert not result.success and "regional" in result.error_message
 
     def test_other_references_still_block(self, tmp_path):
         result, _, _ = table_view(tmp_path, "SELECT ${orders.id} FROM ${orders.SQL_TABLE_NAME}",

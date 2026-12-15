@@ -113,6 +113,8 @@ With `dry_run=True` nothing is written: planned files are printed and
 returned in `MigrationResult.planned_files`.
 """
 
+import contextlib
+import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -298,6 +300,7 @@ class MigrationOrchestrator:
         self._topic_scoped_cache: Dict[str, Dict[str, Set[str]]] = {}
         self._loop_parents_cache: Optional[Dict[str, List[str]]] = None
         self._loop_fields_cache: Dict[str, Set[str]] = {}
+        self._source_stack: List[str] = []  # derived tables whose source is being checked
 
         # Raises ValueError on duplicate grant names
         self.access_grants = load_access_grants(str(looker_repo))
@@ -3369,7 +3372,7 @@ class MigrationOrchestrator:
                         translations.append(translation)
                     templated = " Liquid was translated to Omni Mustache (see Liquid translated)."
                 # After the Liquid: a SQL comment removed with its Liquid takes its references with it
-                sql, substitutions = self._substitute_table_references(sql, looker_view.view_name)
+                sql, substitutions, nested = self._substitute_table_references(sql, looker_view.view_name)
                 if substitutions:
                     report_builder.add_advanced_feature(
                         feature="Table References Substituted",
@@ -3379,12 +3382,13 @@ class MigrationOrchestrator:
                         action_required="Check each table name. If the referenced view changes its table later, "
                                         "this SQL does not follow."
                     )
-                if re.search(r'\$\{[^}]+\}', sql):
+                if set(re.findall(r'\$\{([^}]+)\}', sql)) - set(nested):
                     raise ValueError(
                         f"{MANUAL}: the derived table SQL contains ${{...}} references that are not "
-                        f"`${{view.SQL_TABLE_NAME}}` references to a plain table; migrate this view manually"
+                        f"`${{view.SQL_TABLE_NAME}}` references to a table; migrate this view manually"
                     )
-                schema = self._extract_schema_from_sql(sql)
+                nested_schema = self._report_nested_tables(nested, report_builder, issues)
+                schema = self._extract_schema_from_sql(sql) or nested_schema or self.default_schema
                 report_builder.add_advanced_feature(
                     feature="SQL Derived Table",
                     status="CONVERTED",
@@ -3432,6 +3436,8 @@ class MigrationOrchestrator:
         if len(definitions) > 1:
             return None, None, f"view `{view_name}` is defined more than once under --looker-repo"
         view = definitions[0]
+        if view_name == current_view:
+            return None, None, f"view `{view_name}` reads its own derived table"
         if view.refinement_files:
             return None, None, (f"view `{view_name}` has refinements (`view: +{view_name}`) that are not applied, "
                                 f"so its table is not certain")
@@ -3444,9 +3450,8 @@ class MigrationOrchestrator:
             if resolution.source is not None:
                 table, derived = resolution.source.sql_table_name, resolution.source.derived_table
                 origin = resolution.source.origin
-        if derived or view_name == current_view:
-            return None, None, (f"view `{view_name}` is itself a derived table"
-                                + (f" (inherited from `{origin}`)" if origin else ""))
+        if derived:
+            return None, None, f"view `{view_name}` is a derived table with no query view of its own in Omni"
         if not table or not str(table).strip():
             return None, None, (f"view `{view_name}` has no `sql_table_name` (Looker would use the view name as "
                                 f"the table; that is not assumed here)")
@@ -3455,24 +3460,47 @@ class MigrationOrchestrator:
             return None, None, f"the table name of view `{view_name}` is templated (`{table}`)"
         return table, origin, ''
 
-    def _substitute_table_references(self, sql: str, current_view: str) -> Tuple[str, List[str]]:
+    def _is_query_view(self, view_name: str) -> bool:
         """
-        Replace each `${view.SQL_TABLE_NAME}` that points at a plain table
-        with that table name, verbatim
+        True when the view is one derived table (its own, or inherited) that
+        becomes an Omni query view. A template is not: Omni cannot query it.
+        """
+        definitions = self._load_views()[0].get(view_name, [])
+        if len(definitions) != 1 or self._view_template_decision(definitions[0])[0]:
+            return False
+        view = definitions[0]
+        if view.derived_table or view.sql_table_name:
+            return bool(view.derived_table)
+        resolution = self._view_resolution(view_name)
+        return bool(resolution is not None and resolution.source is not None and resolution.source.derived_table)
+
+    def _substitute_table_references(self, sql: str, current_view: str) -> Tuple[str, List[str], List[str]]:
+        """
+        Replace each `${view.SQL_TABLE_NAME}`
+
+        A view on a plain table gives that table name, verbatim. A view that
+        is itself a derived table gives `${view}`: Omni puts the SQL of that
+        query view in a CTE of the same name, as Looker does.
 
         Returns:
-            (sql, ["`${view.SQL_TABLE_NAME}` → `table`"]) for the report
+            (sql, ["`${view.SQL_TABLE_NAME}` → `table`"] for the report,
+            names of the derived tables referred to as `${view}`)
 
         Raises:
-            ValueError: a reference points at a derived table, a view that
-                is not found, or a templated table name
+            ValueError: a reference points at a view that is not found, has a
+                templated table name or cannot be queried in Omni
         """
         substitutions: List[str] = []
+        nested: List[str] = []
         problems: List[str] = []
 
         def substitute(match):
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
+            if name != current_view and self._is_query_view(name):
+                if name not in nested:
+                    nested.append(name)
+                return f"${{{name}}}"
             table, origin, reason = self._plain_table_of(name, current_view)
             if table is None:
                 problems.append(f"`{reference}`: {reason}")
@@ -3489,19 +3517,74 @@ class MigrationOrchestrator:
                 f"{MANUAL}: the derived table SQL references a table through SQL_TABLE_NAME that cannot be "
                 f"substituted: " + '; '.join(dict.fromkeys(problems)) + ". Migrate this view manually"
             )
-        return out, substitutions
+        return out, substitutions, nested
+
+    def _report_nested_tables(self, nested: List[str], report_builder: ConversionReportBuilder,
+                              issues: List[str]) -> Optional[str]:
+        """
+        Report the derived tables a derived table reads, and the ones that
+        do not convert on their own. Returns the schema of the first one
+        that does.
+        """
+        if not nested:
+            return None
+        schema: Optional[str] = None
+        by_hand: List[str] = []
+        for name in nested:
+            found, problem = self._nested_source(name)
+            schema = schema or found
+            if problem:
+                by_hand.append(f"`{name}` ({problem})")
+        report_builder.add_advanced_feature(
+            feature="Derived Tables Read By This One",
+            status="CONVERTED",
+            details="`${view.SQL_TABLE_NAME}` references to derived tables were written as `${view}`, which Omni "
+                    "compiles to a CTE named after the view: " + ', '.join(f"`${{{name}}}`" for name in nested),
+            action_required=f"Migrate these views too ({', '.join(nested)}). Omni reports \"No such view\" until "
+                            f"they are in the model."
+        )
+        if by_hand:
+            issues.append(f"{MANUAL}: the SQL reads derived tables that are not converted automatically. Write them "
+                          f"by hand under the same names: " + '; '.join(by_hand))
+            report_builder.add_advanced_feature(
+                feature="Derived Tables To Write By Hand",
+                status=MANUAL,
+                details="This view reads them and they do not convert: " + '; '.join(by_hand),
+                action_required="Write each one by hand under the same name. The reference in this view is already "
+                                "right."
+            )
+        return schema
+
+    def _nested_source(self, view_name: str) -> Tuple[Optional[str], Optional[str]]:
+        """(schema, None) when the source of a derived table converts, else (None, reason)"""
+        if view_name in self._source_stack:
+            return None, "it reads itself through another derived table"
+        resolution = self._view_resolution(view_name)
+        source = resolution.source if resolution is not None and not resolution.problem else None
+        self._source_stack.append(view_name)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                schema, _ = self._determine_view_source(
+                    self._cached_view(view_name), ConversionReportBuilder(view_name, view_name, 0), [],
+                    inherited_source=source
+                )
+            return schema, None
+        except ValueError as e:
+            return None, str(e).replace(f"{MANUAL}: ", '').replace(". Migrate this view manually", '')
+        finally:
+            self._source_stack.pop()
 
     def _clean_sql_for_omni(self, sql: str) -> str:
         """Remove `${TABLE}.` prefixes from derived table SQL"""
         return re.sub(r'\$\{TABLE\}\.', '', sql)
 
-    def _extract_schema_from_sql(self, sql: str) -> str:
-        """Schema of the first schema-qualified table in the SQL, else the default"""
+    def _extract_schema_from_sql(self, sql: str) -> Optional[str]:
+        """Schema of the first schema-qualified table in the SQL, None when it names none"""
         match = re.search(r'FROM\s+[`"\[]?([\w\-]+)[`"\]]?\.[`"\[]?([\w\-]+)[`"\]]?(?:\.[`"\[]?([\w\-]+))?', sql, re.IGNORECASE)
         if match:
             # project.dataset.table -> dataset; schema.table -> schema
             return match.group(2) if match.group(3) else match.group(1)
-        return self.default_schema
+        return None
 
     def _convert_explore_source_to_query(
         self,
