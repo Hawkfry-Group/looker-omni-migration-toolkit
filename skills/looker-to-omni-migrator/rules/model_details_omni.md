@@ -277,6 +277,7 @@ joins:
 
 - An alias is a view of the topic: an entry under `views:` with `extends: [real_view]`, joined by its own name. Every entry under `views:` is a view, so an alias written with `join_to_view_as` clashes with an entry of the same name ("Relationship alias duplicates view name"), and an entry with no `extends` has no table.
 - A filter token (`{{# view.field.filter }}`) is filled in from a filter on the name the view goes by in the topic. A token that names the real view behind an alias reads as no filter, and the SQL runs unfiltered.
+- The `default_filter` of a filter-only field reaches a token in a field, also under an alias. It reaches a token in the `sql:` of a query view only when the token names a view by its real name; through an alias only a picked value arrives. Checked on a live instance, not stated in Omni's documentation.
 - Topic names must be unique in a model: topic files are not namespaced by folder.
 - `relationships` (topic-scoped join definitions, same keys as section 9) applies to this topic only. `joins` is still required: it declares which views are in the topic and how they nest.
 - `default_filters` is keyed by `view.field`. An entry with `required: true` beside its operator can be changed by users but not removed, and must have a value:

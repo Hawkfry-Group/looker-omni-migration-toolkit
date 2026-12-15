@@ -116,6 +116,7 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | explore `from:` / `view_name:` that rename the base view | `base_view: <alias>`, declared in the topic's `views:` block with `extends: [real_view]` |
 | explore or join `view_label` | `label` for that view in the topic's `views:` block |
 | field whose SQL names a join alias (`${shop.store_name}`) | left out of the view file; written in the `views:` block of each topic that has the alias |
+| field that reads a parameter or filter of its own view, joined under an alias | written again in the topic's `views:` block with the alias in the token |
 | explore `access_filter`, `sql_always_where`, `sql_always_having` | topic `access_filters`, `always_where_sql`, `always_having_sql` |
 | explore `always_filter` (`N days ago for N days`, named periods such as `last month`, string values, a number) | topic `default_filters` entry with `required: true`; other expressions are reported |
 | explore `fields: [ALL_FIELDS*, -view.a]` | topic `fields: [all_views.*, -view.a, "-tag:table_key"]` |

@@ -219,6 +219,9 @@ DATE_FILTER_TIMEFRAMES = ('date', 'time', 'raw')
 _FIELD_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\}')
 # The same reference as Omni writes it, with an optional timeframe: ${view.field[date]}
 _OMNI_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\[[a-z0-9_]+\])?\}')
+# Keys a field written again under an alias takes from the view file
+_INHERITED_PRESENTATION = {'label', 'description', 'group_label', 'tags', 'ai_context', 'synonyms', 'hidden'}
+
 _SQL_TABLE_NAME_RE = re.compile(r'\$\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\.SQL_TABLE_NAME\s*\}')
 _LOCAL_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}')
 _IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_\-]*')
@@ -927,7 +930,8 @@ class MigrationOrchestrator:
         existing_fields: Dict,
         phase: int,
         verified: bool,
-        view_resolver: Optional[Any] = None
+        view_resolver: Optional[Any] = None,
+        goes_by: Optional[str] = None
     ) -> Tuple[RuleApplier, Dict[str, Tuple[str, ConversionResult]], Dict[str, str]]:
         """
         Convert every field of the view
@@ -940,7 +944,8 @@ class MigrationOrchestrator:
         `view_resolver` maps a name used in `${name.field}` to the real view
         it stands for (None when unknown). Explore mode passes the topic's
         own names; the default is the repo-wide alias map, where a name must
-        stand for a single view.
+        stand for a single view. `goes_by` is the alias this view has in that
+        topic (see `_liquid_context`).
 
         Returns:
             (rule applier, {field: (kind, result)}, {field: reason it cannot be written})
@@ -963,7 +968,7 @@ class MigrationOrchestrator:
             column_fields=self._column_fields(looker_view, existing_fields),
             field_types=field_types,
             type_resolver=lambda view, name: self._resolve_cross_view_type(view_resolver(view) or view, name),
-            liquid_context=self._liquid_context(looker_view.view_name),
+            liquid_context=self._liquid_context(looker_view.view_name, goes_by),
             time_groups=time_groups,
             view_fields=lambda view: self._view_field_info(view_resolver(view))
         )
@@ -1142,12 +1147,24 @@ class MigrationOrchestrator:
     # Liquid, parameters and filter-only fields
     # ------------------------------------------------------------------
 
-    def _liquid_context(self, view_name: str) -> LiquidContext:
-        """Resolver of the Liquid references found in the SQL of `view_name`"""
-        return LiquidContext(
-            field=lambda ref: self._resolve_liquid_ref(view_name, ref),
-            view=lambda name: self._resolve_liquid_view(name, view_name)
-        )
+    def _liquid_context(self, view_name: str, goes_by: Optional[str] = None) -> LiquidContext:
+        """
+        Resolver of the Liquid references found in the SQL of `view_name`
+
+        `goes_by` is the alias the view has in a topic: a token that names
+        the view itself is then written with that name.
+        """
+        def field(ref: str) -> Tuple[Optional[LiquidField], Optional[str]]:
+            target, reason = self._resolve_liquid_ref(view_name, ref)
+            if goes_by and target is not None and target.local:
+                target.view, target.alias = goes_by, True
+            return target, reason
+
+        def view(name: str) -> Tuple[Optional[str], Optional[str]]:
+            found, reason = self._resolve_liquid_view(name, view_name)
+            return (goes_by if goes_by and found == view_name else found), reason
+
+        return LiquidContext(field=field, view=view)
 
     def _alias_targets(self) -> Dict[str, Set[str]]:
         """
@@ -2190,8 +2207,13 @@ class MigrationOrchestrator:
                     topic_view_blocks.setdefault(name, {})['label'] = label
                     carried.append(f"view_label of `{name}` → `label: {label}` in the topic's `views:` block")
             topic_fields, topic_field_lines = self._topic_scoped_for_topic(topic_views, phase, verified, manual)
-            for name, sections in topic_fields.items():
-                topic_view_blocks.setdefault(name, {}).update(sections)
+            extending = {name for name, block in topic_view_blocks.items() if 'extends' in block}
+            alias_fields, alias_field_lines = self._alias_token_fields(topic_views, extending, verified, manual)
+            self._report_lost_defaults(topic_views, manual)
+            for fields_by_view in (topic_fields, alias_fields):
+                for name, sections in fields_by_view.items():
+                    for section, fields in sections.items():
+                        topic_view_blocks.setdefault(name, {}).setdefault(section, {}).update(fields)
 
             # Explore and join `fields:` restrictions → topic `fields:` selectors
             restrictions = self._field_restrictions(explore_info, topic_views, topic_fields, set(skipped))
@@ -2253,7 +2275,8 @@ class MigrationOrchestrator:
             report = self._build_explore_report(
                 explore_name, topic_name, explore_info, relationships, skipped, carried, manual,
                 relationships_file=relationships_file, topic_type=topic_type, inheritance=inheritance,
-                skipped_views=skipped, topic_field_lines=topic_field_lines, prefix=prefix,
+                skipped_views=skipped, topic_field_lines=topic_field_lines, alias_field_lines=alias_field_lines,
+                prefix=prefix,
                 has_views_block=bool(topic_view_blocks), restrictions=restrictions
             )
 
@@ -2863,7 +2886,8 @@ class MigrationOrchestrator:
                 continue
             full = self._full_view(real)
             _, results, blocked = self._convert_view_fields(
-                full, {}, {}, phase if phase is not None else 0, verified, view_resolver=topic_views.get
+                full, {}, {}, phase if phase is not None else 0, verified, view_resolver=topic_views.get,
+                goes_by=topic_name if topic_name != real else None
             )
             grants = {prefixed.split(':', 1)[-1]: list(names)
                       for prefixed, names in (full.field_access_grants or {}).items()}
@@ -2914,6 +2938,112 @@ class MigrationOrchestrator:
                 "human:\n" + '\n'.join(not_written)
             ))
         return blocks, lines
+
+    def _alias_token_fields(
+        self,
+        topic_views: Dict[str, str],
+        declared: Set[str],
+        verified: bool,
+        manual: List[Tuple[str, str]]
+    ) -> Tuple[Dict[str, Dict[str, Dict[str, Dict]]], List[str]]:
+        """
+        Fields to write again in the topic because the topic knows their
+        view by an alias and their SQL reads the view's own parameter or filter
+
+        `{{ filters.stores.level.value }}` in the view file is filled in from
+        `stores`. In a topic that declares `shop: { extends: [stores] }` the
+        user picks a value on `shop`, so the token stays empty and the field
+        returns its ELSE branch or nothing. The same field written under
+        `shop` with the token `filters.shop.level.value` is filled in, and so
+        is every field built on it. Tokens in the `sql:` of a query view
+        follow the alias on their own, except for the default value
+        (`_report_lost_defaults`).
+
+        `declared` holds the aliases the topic declares with `extends:`. One
+        that is not declared cannot hold a field, and is a manual item.
+
+        Returns:
+            ({alias: {'dimensions' | 'measures': {field: yaml dict}}}, report lines)
+        """
+        blocks: Dict[str, Dict[str, Dict[str, Dict]]] = {}
+        lines: List[str] = []
+        not_bound: List[str] = []
+        for alias, real in topic_views.items():
+            full = self._full_view(real) if alias != real else None
+            if full is None or not any(has_liquid(data.get('sql')) for fields in self._field_kinds(full).values()
+                                       for data in fields.values()):
+                continue
+            in_view_file = {name for name, exposed in self._exposed_fields(real).items() if exposed.reason is None}
+            _, results, _ = self._convert_view_fields(full, {}, {}, 0, verified, view_resolver=topic_views.get,
+                                                      goes_by=alias)
+            grants = {prefixed.split(':', 1)[-1]: list(needed)
+                      for prefixed, needed in (full.field_access_grants or {}).items()}
+            names = []
+            for name, (kind, result) in results.items():
+                if name not in in_view_file or not result.omni_field or not result.liquid:
+                    continue
+                if not (any(target.local for target in result.liquid.fields)
+                        or f"{{{{ {alias}.in_query }}}}" in result.omni_field.sql):
+                    continue
+                names.append(name)
+                if alias not in declared:
+                    continue
+                data = (measure_to_yaml_dict if kind == 'measure' else dimension_to_yaml_dict)(result.omni_field)
+                # A measure whose sql is replaced loses its aggregate_type and filters: they go together
+                section = 'measures' if kind == 'measure' else 'dimensions'
+                data = {key: value for key, value in data.items() if key not in _INHERITED_PRESENTATION}
+                if name in grants:  # written again and not left to inheritance: a restriction must not get lost
+                    data['required_access_grants'] = grants[name]
+                blocks.setdefault(alias, {}).setdefault(section, {})[name] = data
+            if names and alias in declared:
+                lines.append(f"- `{alias}` (view `{real}`): {', '.join(f'`{name}`' for name in names)}")
+            elif names:
+                not_bound.append(f"- `{alias}` (view `{real}`): {', '.join(names)}")
+        if not_bound:
+            manual.append((
+                "Parameters that do not reach an alias",
+                "These fields read a parameter or filter of their own view. This topic knows the view by an alias "
+                "it does not declare with `extends:`, so a value picked on the alias does not reach them:\n"
+                + '\n'.join(not_bound)
+            ))
+        return blocks, lines
+
+    def _report_lost_defaults(self, topic_views: Dict[str, str], manual: List[Tuple[str, str]]) -> None:
+        """
+        Manual item for derived tables that read, through an alias, a
+        parameter or filter with a default value
+
+        Omni fills the token in the `sql:` of a query view when a value is
+        picked on the alias, and leaves it empty when none is: the default
+        value only arrives under the view's real name. Neither repeating the
+        filter under the alias nor a topic default changes that.
+        """
+        items: List[str] = []
+        for name, real in topic_views.items():
+            full = self._full_view(real)
+            sql = (full.derived_table or {}).get('sql') if full is not None else None
+            if not isinstance(sql, str) or not has_liquid(sql):
+                continue
+            translation = translate_liquid(sql, self._liquid_context(real, name if name != real else None))
+            lost: Dict[str, str] = {}
+            for target in translation.fields if translation.sql is not None else []:
+                owner = self._full_view(topic_views[target.view]) if target.view in topic_views else None
+                if not target.alias or owner is None or target.kind not in ('parameter', 'filter'):
+                    continue
+                default = (owner.parameters.get(target.name) or owner.filters.get(target.name) or {}).get('default_value')
+                if default not in (None, ''):
+                    lost[target.token] = str(default)
+            if lost:
+                items.append(f"- `{name}` (view `{real}`): "
+                             + ', '.join(f"`{token}` (default `{default}`)" for token, default in lost.items()))
+        if items:
+            manual.append((
+                "Default values that do not reach a derived table",
+                "The SQL of these derived tables reads a parameter or filter through an alias. Omni fills in a value "
+                "the user picks, and not the default value: a query with nothing picked runs as if the filter had "
+                "no value. Set the value on every dashboard and saved query that uses the topic:\n"
+                + '\n'.join(items)
+            ))
 
     def _topic_field_outcome(
         self,
@@ -3030,6 +3160,7 @@ class MigrationOrchestrator:
         inheritance: Optional[ExtendsResolution] = None,
         skipped_views: Optional[List[str]] = None,
         topic_field_lines: Optional[List[str]] = None,
+        alias_field_lines: Optional[List[str]] = None,
         prefix: Optional[str] = None,
         has_views_block: bool = False,
         restrictions: Optional[FieldRestrictions] = None
@@ -3076,6 +3207,17 @@ class MigrationOrchestrator:
                 "visible unless Looker hides it.",
                 "",
             ] + topic_field_lines + [""]
+        if alias_field_lines:
+            lines += [
+                "## Fields rewritten for an alias",
+                "",
+                "Fields whose SQL reads a parameter or filter of their own view, in a view this explore joins under "
+                "an alias. Omni fills a token from the name the view has in the topic, so the SQL is written again "
+                "in the topic's `views:` block with the alias in the token. Label, description, visibility and "
+                "tags come from the view file. Explore mode does not read the scope CSV: remove a field from the "
+                "block when the view file does not have it.",
+                "",
+            ] + alias_field_lines + [""]
 
         lines += self._field_restriction_lines(explore_info, restrictions)
 

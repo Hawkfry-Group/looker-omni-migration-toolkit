@@ -128,6 +128,8 @@ The console ends with `⚠️ COMPLETED WITH N ITEM(S) NEEDING MANUAL ACTION` an
 | `Unresolved field references` | A `${alias.field}` in a join condition or a row restriction names a field the aliased view does not have. Fix the reference in the topic |
 | `Alias references not verified` | The view behind an alias is not under `--looker-repo`, or is defined twice. Check the references by hand |
 | `Cross-view fields needing attention` | A field that references a join alias could not be converted or checked, or carries access grants. Write it in the topic's `views:` block by hand, or define the grants |
+| `Parameters that do not reach an alias` | Fields read a parameter or filter of their own view, and the topic knows the view by an alias made with `join_to_view_as`. Run without `--relationships-file`, or rename the alias, so that the topic can declare it with `extends:` |
+| `Default values that do not reach a derived table` | Through an alias, Omni fills in a picked value and not the default. Set the value on each dashboard and saved query that uses the topic |
 | `Join alias x has the name of another view` | Check that the alias means the joined view inside the topic |
 | `always_filter (NOT carried)` | The expression is outside the translated forms, or has no value. Add a `default_filters` entry with `required: true` to the topic by hand |
 | `Named date periods (verify)` | A required filter was written as `is: <period>`. Only `last month` was confirmed on a live Omni instance; check the others return the Looker date range |
