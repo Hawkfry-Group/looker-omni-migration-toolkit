@@ -111,7 +111,44 @@ class TestResolveViewExtends:
             view: right { extends: [base_entity] }
             view: child { extends: [left, right] }
         """)
-        assert resolution.fields["status"].conflict == ["left", "right"]
+        status = resolution.fields["status"]
+        assert status.conflict == ["left", "right"]
+        # `right` only passes on what `left` already overrides
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.origin == "left"
+
+    def test_override_above_the_parent_survives_a_shared_grandparent(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: middle { extends: [base_entity] dimension: status { sql: LOWER(${TABLE}.status) ;; } }
+            view: left { extends: [middle] }
+            view: right { extends: [base_entity] }
+            view: child { extends: [left, right] }
+        """)
+        status = resolution.fields["status"]
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.origin == "middle"
+
+    def test_both_branches_of_a_diamond_override(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: left { extends: [base_entity]
+              dimension: status { sql: LOWER(${TABLE}.status) ;; }
+              dimension: amount { label: "Left" } }
+            view: right { extends: [base_entity]
+              dimension: status { label: "Right" }
+              dimension: amount { label: "Right" } }
+            view: child { extends: [left, right] }
+        """)
+        status, amount = resolution.fields["status"], resolution.fields["amount"]
+        # Different parameters: both overrides are kept. The same one: the last parent wins
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.data["label"] == "Right"
+        assert amount.data["label"] == "Right" and amount.origin == "right"
+
+    def test_table_overridden_in_one_branch_of_a_diamond(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: stored { sql_table_name: shop.stored ;; }
+            view: left { extends: [stored] sql_table_name: shop.left ;; }
+            view: right { extends: [stored] }
+            view: child { extends: [left, right] }
+        """)
+        assert resolution.source.sql_table_name == "shop.left" and resolution.source.origin == "left"
 
     @pytest.mark.parametrize("lkml, reason", [
         ("view: child { extends: [missing_parent] }", "`missing_parent` was not found"),
@@ -300,6 +337,158 @@ class TestViewExtends:
         assert "hidden" not in status
         assert "Extends Conflict" in report and "status" in report and "audit_fields" in report
         assert not any("CSV field 'status'" in issue for issue in result.issues)
+
+    def test_override_in_one_branch_of_a_diamond_is_written(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { extends: [base_entity] dimension: status { sql: LOWER(${TABLE}.status) ;; } }
+            view: right { extends: [base_entity] }
+            view: orders { extends: [left, right] sql_table_name: shop.orders ;; }
+        """)
+        result, _ = migrate(tmp_path, repo, "orders", [("status", "dimension")])
+        assert result.success, result.error_message
+        view, report = output(tmp_path, "orders")
+        assert view["dimensions"]["status"]["sql"] == "LOWER(status)"
+        assert "Looker uses the definition last declared in `left`" in report
+
+    def test_parameter_resolved_in_a_parent_is_typed_by_its_uses_there(self, tmp_path):
+        # `middle` writes its own `pick`, so what `left` does with the parameter does not count for `orders`
+        repo = make_repo(tmp_path, """
+            view: picks { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: left { extends: [picks]
+              parameter: pick { label: "Pick" }
+              dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+            view: right { extends: [picks] }
+            view: middle { extends: [left, right] dimension: picked { sql: '{% parameter pick %}' ;; } }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; }
+        """)
+        for view, kind in (("left", "column"), ("middle", "string")):
+            result, _ = migrate(tmp_path, repo, view, [("picked", "dimension")])
+            assert result.success, result.error_message
+            written = output(tmp_path, view)[0]
+            assert "picked" in written["dimensions"] and written["filters"]["pick"]["type"] == kind
+        migrate(tmp_path, repo, "orders", [("picked", "dimension")])
+        assert output(tmp_path, "orders")[0]["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
+
+    @pytest.mark.parametrize("listed, hidden", [("rates", False), ("middle", False), ("other", True)])
+    def test_visibility_follows_a_field_rewritten_at_every_level(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: rates { parameter: rate { type: number } dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: middle { extends: [rates] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        scope = csv(tmp_path, [("0", listed, "total", "dimension"), ("0", "orders", "region", "dimension")])
+        result = MigrationOrchestrator(skill_path=SKILL_ROOT, looker_repo=repo, omni_repo=tmp_path / "out" / "views",
+                                       csv_path=scope).migrate_view("orders", 0, "Team A")
+        assert result.success, result.error_message
+        assert output(tmp_path, "orders")[0]["dimensions"]["total"].get("hidden", False) is hidden
+
+    def test_view_defined_twice_in_a_file_does_not_stop_the_others(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: twice { dimension: a {} }
+            view: twice { dimension: a {} }
+            view: rates { parameter: rate { type: number } }
+            view: uses_twice { extends: [twice, rates] dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: orders { sql_table_name: shop.orders ;; parameter: pick { type: number } dimension: region {} }
+        """)
+        for view, field in (("orders", "region"), ("uses_twice", "total")):
+            result, _ = migrate(tmp_path, repo, view, [(field, "dimension")])
+            assert result.success, result.error_message
+
+    def test_redeclared_parameter_is_typed_by_the_derived_table_the_view_inherits(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: summary_base {
+              parameter: source { type: unquoted allowed_value: { value: "orders" } }
+              derived_table: { sql: SELECT id FROM {% parameter source %} ;; }
+            }
+            view: summary { extends: [summary_base]
+              parameter: source { default_value: "orders" }
+              dimension: id { primary_key: yes } }
+        """)
+        result, _ = migrate(tmp_path, repo, "summary", [("id", "dimension")])
+        assert result.success, result.error_message
+        view = load_yaml(tmp_path / "out" / "views" / "summary.query.view")
+        assert view["filters"]["source"]["type"] == "column"
+        assert "{{ filters.summary.source.value }}" in view["sql"]
+
+    def test_derived_table_a_template_passes_on_does_not_type_its_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: summary_base {
+              parameter: source { type: unquoted allowed_value: { value: "a" } }
+              derived_table: { sql: SELECT 1 AS id FROM {% parameter source %} ;; }
+            }
+            view: middle { extension: required extends: [summary_base] parameter: source { default_value: "a" } }
+            view: summary { extends: [middle]
+              derived_table: { sql: SELECT '{% parameter source %}' AS id ;; }
+              dimension: id { primary_key: yes } }
+        """)
+        result, _ = migrate(tmp_path, repo, "summary", [("id", "dimension")])
+        assert result.success, result.error_message
+
+    def test_derived_table_of_a_template_does_not_type_the_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "x" } } }
+            view: right { parameter: pick { type: unquoted allowed_value: { value: "y" } } }
+            view: stored { extends: [left, right]
+              derived_table: { sql: SELECT id FROM {% parameter pick %} ;; }
+              dimension: id { primary_key: yes } }
+            view: middle { extension: required extends: [stored]
+              derived_table: { sql: SELECT '{% parameter pick %}' AS id ;; } }
+            view: summary { extends: [middle] parameter: pick { default_value: "y" } }
+        """)
+        for view, kind in (("stored", "column"), ("summary", "string")):
+            result, _ = migrate(tmp_path, repo, view, [("id", "dimension"), ("pick", "filter")])
+            assert result.success, result.error_message
+            assert load_yaml(tmp_path / "out" / "views" / f"{view}.query.view")["filters"]["pick"]["type"] == kind
+
+    def test_inheritance_summary_leaves_out_what_the_view_writes_itself(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: orders { extends: [audit_fields] sql_table_name: shop.orders ;; dimension: status { label: "Own" } }
+        """)
+        migrate(tmp_path, repo, "orders", [("status", "dimension")])
+        line = next(line for line in output(tmp_path, "orders")[1].splitlines() if "are not copied here" in line)
+        assert "from `audit_fields`: updated_by" in line and "status" not in line
+
+    def test_parameter_listed_under_the_child_is_sent_to_the_view_that_writes_it(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: string label: "Left" } }
+            view: right { parameter: pick { type: string label: "Right" } }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        result, _ = migrate(tmp_path, repo, "orders", [("region", "dimension"), ("pick", "filter")])
+        text = '\n'.join(result.issues) + output(tmp_path, "orders")[1]
+        assert "pick (from `middle`)" in text and "pick (from `right`)" not in text
+        assert "from `middle`: pick" in text and "from `right`: pick" not in text  # the inheritance summary agrees
+
+    def test_conflict_report_says_tagged_only_for_fields_that_have_tags(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: string label: "Left" } dimension: tier { sql: 'l' ;; } }
+            view: right { parameter: pick { type: string label: "Right" } dimension: tier { sql: 'r' ;; } }
+            view: orders { extends: [left, right] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "orders", [("tier", "dimension")])
+        view, report = output(tmp_path, "orders")
+        assert view["filters"]["pick"]["label"] == "Right"
+        lines = {name: next(line for line in report.splitlines() if f"{name} (" in line and "defined differently" in line)
+                 for name in ("pick", "tier")}
+        assert "resolved_from_extends" in lines["tier"]
+        assert "Written into this view with the Looker definition." in lines["pick"]
+
+    @pytest.mark.parametrize("listed, hidden", [("left", True), ("middle", False)])
+    def test_rewritten_field_has_the_visibility_of_the_parent_that_writes_it(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: rates { parameter: rate { type: number } dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: left { extends: [rates] dimension: total { sql: {% parameter rate %} + 2 ;; } }
+            view: right { extends: [rates] }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        scope = csv(tmp_path, [("0", listed, "total", "dimension"), ("0", "orders", "region", "dimension")])
+        result = MigrationOrchestrator(skill_path=SKILL_ROOT, looker_repo=repo, omni_repo=tmp_path / "out" / "views",
+                                       csv_path=scope).migrate_view("orders", 0, "Team A")
+        assert result.success, result.error_message
+        total = output(tmp_path, "orders")[0]["dimensions"]["total"]
+        assert total["sql"] == "{{ filters.orders.rate.value }} + 2" and total.get("hidden", False) is hidden
 
     def test_conflict_field_outside_the_csv_is_written_hidden(self, tmp_path):
         repo = make_repo(tmp_path, CHILD)

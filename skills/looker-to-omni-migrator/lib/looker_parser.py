@@ -633,7 +633,8 @@ class InheritedField:
     origin: str  # view whose definition was applied last
     via: str  # direct parent it arrives through (the last one when several supply it)
     # Direct parents that supply DIFFERENT definitions, in `extends:` order.
-    # Looker uses the last one, Omni the first. Empty when there is no conflict.
+    # Omni uses the first one, Looker the merge in `data`. Empty when there is
+    # no conflict.
     conflict: List[str] = field(default_factory=list)
 
 
@@ -697,6 +698,7 @@ def _build_chain(
 ) -> _ViewChain:
     name = view.view_name
     inherited: Dict[str, InheritedField] = {}
+    layered: Dict[str, Dict[str, Any]] = {}  # conflicting fields, built up view by view
     ancestors: List[str] = []
     inherited_source: Optional[ViewSource] = None
     skipped: Set[str] = set()
@@ -728,7 +730,7 @@ def _build_chain(
                     f"`{parent_name}`"
                 )
             elif previous.data != supplied.data:
-                # Looker merges parameter by parameter, the later parent winning
+                # `data` and `origin` are settled below, once every parent is known
                 inherited[field_name] = InheritedField(
                     kind=supplied.kind,
                     data={**previous.data, **supplied.data},
@@ -736,8 +738,19 @@ def _build_chain(
                     via=parent_name,
                     conflict=(previous.conflict or [previous.via]) + [parent_name]
                 )
-        if parent.source is not None:
-            inherited_source = parent.source
+
+    # Looker merges parameter by parameter, a later view winning. Each view of
+    # the chain counts once, after its own parents: a parent that only passes on
+    # what a shared grandparent defines does not undo the override of another.
+    for ancestor in ancestors:
+        ancestor_view = definitions[ancestor][0]
+        for field_name, (_, data) in {**own_fields(ancestor_view), **own_filter_fields(ancestor_view)}.items():
+            if field_name in inherited and inherited[field_name].conflict:
+                layered[field_name] = {**layered.get(field_name, {}), **data}
+                inherited[field_name].data, inherited[field_name].origin = layered[field_name], ancestor
+        if ancestor_view.sql_table_name or ancestor_view.derived_table:
+            inherited_source = ViewSource(origin=ancestor, sql_table_name=ancestor_view.sql_table_name,
+                                          derived_table=ancestor_view.derived_table)
 
     fields = {field_name: replace(supplied, conflict=[]) for field_name, supplied in inherited.items()}
     for field_name, (kind, data) in {**own_fields(view), **own_filter_fields(view)}.items():
@@ -850,15 +863,18 @@ def resolve_view_extends(
     Resolve everything a view inherits through `extends:`
 
     Parents are applied in list order (a later parent wins over an earlier
-    one, parameter by parameter), each parent after its own chain. Views
-    shared by several branches (diamonds) are resolved once. `definitions`
-    comes from `load_views`; pass the same `cache` dict to every call of a
-    run so each view of the repository is resolved once.
+    one, parameter by parameter), each parent after its own chain. A view
+    shared by several branches (a diamond) is applied once, before the views
+    that extend it, so an override in one branch is kept when another branch
+    only passes on the shared definition. The same goes for the table or
+    derived table. `definitions` comes from `load_views`; pass the same
+    `cache` dict to every call of a run so each view of the repository is
+    resolved once.
 
     A field that reaches the view through two parents with different
-    definitions is a conflict (`InheritedField.conflict`): Looker uses the
-    last parent, Omni the first. The same definition arriving twice (a
-    shared grandparent) is not a conflict.
+    definitions is a conflict (`InheritedField.conflict`): Omni uses the
+    first parent, Looker the merge above. The same definition arriving twice
+    (a shared grandparent) is not a conflict.
 
     A chain may be circular (a view and its add-on view extend each other).
     The link back to a view that is already being resolved is skipped, as

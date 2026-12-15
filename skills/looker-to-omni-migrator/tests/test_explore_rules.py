@@ -617,6 +617,33 @@ class TestExploreExtends:
         assert users["join_type"] == "inner" and users["relationship_type"] == "one_to_one"
         assert "Multiple parents" in report
 
+    def test_override_is_kept_when_parents_share_a_grandparent(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: root {
+              view_name: orders
+              label: "Root"
+              group_label: "Root"
+              sql_always_where: 1 = 1 ;;
+              join: users { type: inner relationship: many_to_one sql_on: ${orders.user_id} = ${users.id} ;; }
+            }
+            explore: first {
+              extends: [root]
+              label: "First"
+              group_label: "First"
+              sql_always_where: 2 = 2 ;;
+              join: users { sql_on: ${orders.buyer_id} = ${users.id} ;; }
+            }
+            explore: second { extends: [root] group_label: "Second" }
+            explore: sales { extends: [first, second] }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "sales")
+        # `second` only passes on what `first` overrides
+        assert topic["label"] == "First" and topic["always_where_sql"] == "2 = 2"
+        users = next(r for r in topic["relationships"] if r["join_to_view"] == "users")
+        assert users["on_sql"] == "${orders.buyer_id} = ${users.id}" and users["join_type"] == "inner"
+        assert topic["group_label"] == "Second"  # both override it: the later parent wins
+        assert "`root` overrides" not in report
+
     @pytest.mark.parametrize("model,missing", [
         ("explore: sales { extends: [nowhere] view_name: orders }", "nowhere"),
         ("explore: mid { extends: [nowhere] view_name: orders }\nexplore: sales { extends: [mid] }", "nowhere"),
@@ -669,6 +696,18 @@ class TestExploreExtends:
         _, topic, report = migrate(tmp_path, repo, "sales")
         assert topic["access_filters"] == [{"field": "orders.region", "user_attribute": "allowed_region"}]
         assert "Access filters: child replaces the parent's" in report
+
+    def test_access_filter_report_names_the_one_that_was_written(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: first { view_name: orders access_filter: { field: orders.region user_attribute: one } }
+            explore: root { view_name: orders access_filter: { field: orders.region user_attribute: two } }
+            explore: second { extends: [root] access_filter: { field: orders.region user_attribute: three } }
+            explore: sales { extends: [first, second] }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "sales")
+        assert topic["access_filters"] == [{"field": "orders.region", "user_attribute": "three"}]
+        assert report.count("Only those of `second` were written") == 2
+        assert "Only those of `root`" not in report
 
     def test_resolver_api(self, tmp_path):
         repo = self.repo(tmp_path, "explore: sales { extends: [orders_base] }\n")

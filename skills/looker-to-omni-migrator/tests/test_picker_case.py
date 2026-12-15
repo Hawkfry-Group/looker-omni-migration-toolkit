@@ -115,6 +115,18 @@ class TestRefused:
         ("COUNT({% if level._parameter_value == 'a' %} DISTINCT {% endif %} x)", "holds `DISTINCT`"),
         ("{% if level._parameter_value == 'a' %} SELECT 1 {% else %} SELECT 2 {% endif %}", "holds `SELECT`"),
         ("SELECT {% if level._parameter_value == 'a' %} x AS v {% else %} y AS v {% endif %}", "holds `AS`"),
+        ("SELECT {% if level._parameter_value == 'a' %} x v {% else %} y v {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} SUM(x) days {% else %} 0 {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} t.date v {% else %} t.time v {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} DATE_SUB(x, INTERVAL 1 DAY) day {% else %} y {% endif %}",
+         "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} d + INTERVAL 1 DAY day {% else %} y {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} x::date \"Day\" {% else %} y {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} SUM(x)total {% else %} y {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} date v {% else %} zone v {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} SUM(x) \"v\" {% else %} 0 {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} ${city} v {% else %} 0 {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} CASE WHEN x THEN 1 END v {% else %} 0 {% endif %}", "looks like an alias"),
         ("SELECT {% if level._parameter_value == 'a' %} SUM( {% else %} AVG( {% endif %} x)", "open"),
         ("SELECT {% if level._parameter_value == 'a' %} x + {% endif %} y", "ends with `+`"),
         ("{% if level._parameter_value == 'a' %} {% else %} y {% endif %}", "empty"),
@@ -145,12 +157,20 @@ class TestRefused:
         ("{% if level._parameter_value == 'a' %} x {% else %} y {% elsif level._parameter_value == 'b' %} z {% endif %}",
          "after `{% else %}`"),
         ("'{% if level._parameter_value == 'a' %}x{% endif %}'", "quoted string"),
+        ("F(s, $$^{% if level._parameter_value == 'a' %}abc{% else %}xyz{% endif %}_$$, '')", "where a value stands"),
     ])
     def test_reason_is_named(self, sql, reason):
         assert reason in refused(sql)
 
     @pytest.mark.parametrize("text", ["a", "${v.f}", "-a", "LEFT(a, 3)", "a BETWEEN 1 AND 2", "CASE WHEN a THEN b END",
-                                      "a::varchar", "EXTRACT(year FROM d)", "(SELECT MAX(x) FROM t)", "'it''s, ok'"])
+                                      "a::varchar", "EXTRACT(year FROM d)", "(SELECT MAX(x) FROM t)", "'it''s, ok'",
+                                      "a::double precision", "DATE '2026-01-01'",
+                                      "d + INTERVAL 1 DAY", "d - INTERVAL '3' days", "a IS NOT NULL", "a IS TRUE",
+                                      "NOT a", "d AT TIME ZONE tz", "a COLLATE \"de\"", "a DIV b", "t.a", "a LIKE b",
+                                      "RANK() OVER w", "a NOT IN (1, 2)", "SUM(x) / 1e6", "1.5E-3 * a",
+                                      "d + INTERVAL (a + 1) DAY", "INTERVAL '1' YEAR TO MONTH", "DATE \"2026-01-01\"",
+                                      "a::character varying", "x & 0xFF", 'r"^a.*"', "b'ab'", "d + INTERVAL -1 DAY", "d + INTERVAL t.n DAY", "d - INTERVAL 7 * n DAY", "d - INTERVAL DAYOFWEEK(d) DAY",
+                                      "d + INTERVAL ABS(n) DAY", "a MOD b", "t.days"])
     def test_complete_expressions(self, text):
         assert branch_problem(text) is None
 

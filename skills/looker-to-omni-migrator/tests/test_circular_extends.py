@@ -180,3 +180,81 @@ class TestMigration:
                                                                     ("orders_custom", "ok", "dimension")])
         assert "band_label" not in view["dimensions"] and "ok" in view["dimensions"]
         assert any("band_label" in issue and "from view orders" in issue for issue in result.issues)
+
+    def test_parent_that_resolves_a_field_differently_on_its_own(self, tmp_path):
+        # On its own `mix` reaches `extra` through `orders` first, so `addon` wins there. From `orders` it does not
+        repo = make_repo(tmp_path, """
+            view: orders { extends: [mix, extra] sql_table_name: shop.orders ;; dimension: id {} }
+            view: mix { extends: [addon, extra] }
+            view: addon { extends: [orders] dimension: tier { sql: 'addon' ;; } }
+            view: extra { dimension: tier { sql: 'extra' ;; } dimension: same { sql: 'same' ;; } }
+        """)
+        mix, _, _ = migrate(tmp_path, repo, "mix", [("mix", "tier", "dimension")])
+        view, _, _ = migrate(tmp_path, repo, "orders", [("orders", "id", "dimension")])
+        assert view["extends"] == ["mix", "extra"]
+        assert mix["dimensions"]["tier"]["sql"] == "'addon'" and view["dimensions"]["tier"]["sql"] == "'extra'"
+        assert "same" not in view["dimensions"]  # the parents bring this one as it is
+
+    def test_parameter_that_both_sides_of_a_loop_also_get_from_a_shared_parent(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: picks { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: orders { extends: [orders_custom, picks] sql_table_name: shop.orders ;;
+              dimension: id { primary_key: yes } dimension: picked { sql: '{% parameter pick %}' ;; } }
+            view: orders_custom { extends: [orders, picks] }
+        """)
+        view, _, _ = migrate(tmp_path, repo, "orders", [("orders", "picked", "dimension")])
+        assert view["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
+        picks, _, _ = migrate(tmp_path, repo, "picks", [("picks", "pick", "filter")])
+        assert picks["filters"]["pick"]["type"] == "string"
+
+    def test_parameter_a_template_only_gets_through_the_loop_comes_from_the_other_parent(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: right { parameter: pick { type: unquoted allowed_value: { value: "b" } } }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [orders_custom, middle] sql_table_name: shop.orders ;; dimension: id {} }
+            view: orders_custom { extends: [orders] dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+        """)
+        middle, _, _ = migrate(tmp_path, repo, "middle", [("orders_custom", "picked", "dimension")])
+        assert middle["filters"]["pick"]["type"] == "column" and "hidden" not in middle["filters"]["pick"]
+
+    def test_use_in_a_template_counts_for_the_view_that_settles_the_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: right {
+              parameter: pick { type: unquoted allowed_value: { value: "b" } }
+              derived_table: { sql: SELECT '{% parameter pick %}' AS id ;; }
+              dimension: id { primary_key: yes }
+            }
+            view: orders { extends: [orders_custom, left, right] sql_table_name: shop.orders ;; }
+            view: orders_custom { extends: [orders] dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+        """)
+        rows = [("orders_custom", "picked", "dimension"), ("right", "id", "dimension")]
+        orders, _, _ = migrate(tmp_path, repo, "orders", rows)
+        assert orders["filters"]["pick"]["type"] == "column" and "picked" in orders["dimensions"]
+        custom, _, _ = migrate(tmp_path, repo, "orders_custom", rows)
+        assert "picked" in custom["dimensions"]
+        assert orchestrator(tmp_path, repo, rows).migrate_view("right", 0, "Team A").success
+
+    @pytest.mark.parametrize("listed, hidden", [("orders", False), ("right", True)])
+    def test_copied_field_has_the_visibility_of_the_view_that_settles_it(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: left { dimension: tier { sql: 'left' ;; } }
+            view: right { dimension: tier { sql: 'right' ;; } }
+            view: orders { extends: [orders_custom, left, right] sql_table_name: shop.orders ;; }
+            view: orders_custom { extends: [orders] dimension: own {} }
+        """, "explore: orders_custom {}\n")
+        view, _, _ = migrate(tmp_path, repo, "orders_custom", [(listed, "tier", "dimension"),
+                                                               ("orders_custom", "own", "dimension")])
+        assert view["dimensions"]["tier"]["sql"] == "'right'"
+        assert view["dimensions"]["tier"].get("hidden", False) is hidden
+
+    @pytest.mark.parametrize("listed, hidden", [("orders", False), ("orders_custom", True)])  # the template has no `id`
+    def test_field_copied_through_a_template_keeps_the_visibility_of_the_main_view(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: orders { extends: [orders_custom] sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }
+            view: orders_custom { extends: [orders] dimension: own {} }
+            view: returns { extends: [orders_custom] sql_table_name: shop.returns ;; dimension: reason {} }
+        """, "explore: returns {}\n")
+        view, _, _ = migrate(tmp_path, repo, "returns", [(listed, "id", "dimension"), ("returns", "reason", "dimension")])
+        assert view["dimensions"]["id"].get("hidden", False) is hidden

@@ -118,7 +118,7 @@ import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .access_grant_parser import load_access_grants
 from .config import MigrationConfig
@@ -176,6 +176,7 @@ from .omni_models import (
     dimension_to_yaml_dict,
     measure_to_yaml_dict,
 )
+from .picker_case import comment_spans
 from .rule_applier import (
     MANUAL,
     ConversionResult,
@@ -253,6 +254,11 @@ class MigrationResult:
     # Every file written (or, in dry-run, that would be written)
     planned_files: List[Path] = field(default_factory=list)
     relationships_file_path: Optional[Path] = None
+
+
+def _in_comment(sql: str, match: 're.Match') -> bool:
+    """True when the match sits in a SQL comment"""
+    return any(start <= match.start() < end for start, end in comment_spans(sql))
 
 
 class MigrationOrchestrator:
@@ -378,7 +384,7 @@ class MigrationOrchestrator:
                                if name not in declared_names} if inheritance else {}
             # Parameters and filter-only fields this view writes, and the ones a parent writes
             filter_fields = own_filter_fields(looker_view)
-            inherited_filters = {name: f.origin for name, f in inheritance.fields.items()
+            inherited_filters = {name: self._written_by(view_name, name) for name, f in inheritance.fields.items()
                                  if f.kind in FILTER_KINDS and name not in filter_fields} if inheritance else {}
             print(f"      ✓ Found: {looker_view.file_path}")
             print(f"      ✓ Dimensions: {len(looker_view.dimensions)}")
@@ -400,15 +406,17 @@ class MigrationOrchestrator:
             scope = self._resolve_scope(csv_fields, kinds, looker_view, view_name, report_builder, issues, inherited,
                                         filter_fields, inherited_filters)
             in_scope_names: Set[str] = set().union(*scope.values())
-            # A field rewritten from a parent keeps the visibility the CSV gives it there
+            # A field rewritten from a parent keeps the visibility it has in that parent
             parent_scope: Dict[str, Set[str]] = {}
-            for name in sorted(retargeted | copied):
-                origin = inheritance.fields[name].origin
-                if origin not in parent_scope:
-                    parent_scope[origin] = {row.get('field') for row in load_and_filter_csv(
-                        str(self.csv_path), owner, phase, origin)}
-                if name in parent_scope[origin]:
-                    in_scope_names.add(name)
+
+            def listed(view: str, name: str) -> bool:
+                if view not in parent_scope:
+                    parent_scope[view] = {row.get('field') for row in load_and_filter_csv(
+                        str(self.csv_path), owner, phase, view)}
+                return name in parent_scope[view]
+
+            in_scope_names |= {name for name in retargeted | copied
+                               if self._visible_through_extends(inheritance, name, listed)}
 
             self._flag_view_features(looker_view, report_builder, issues, resolution)
 
@@ -900,8 +908,10 @@ class MigrationOrchestrator:
         """
         Fields the view inherits in Looker that no link written in its Omni
         `extends:` brings: they come through a link that closes a loop, in
-        this view or in a template it extends. Empty for a view with no loop
-        in its chain. Read from the LookML alone.
+        this view or in a template it extends. Also fields a parent brings
+        with another definition, because the parent resolves the loop from
+        its own side. Empty for a view with no loop in its chain. Read from
+        the LookML alone.
         """
         if view_name not in self._loop_fields_cache:
             resolution = self._view_resolution(view_name)
@@ -912,8 +922,71 @@ class MigrationOrchestrator:
                     chain = self._view_resolution(parent)
                     supplied = self._declared_names(parent) | set(chain.fields if chain is not None else ())
                     missing -= supplied - (self._loop_fields(parent) - self._copied_fields(parent))
+                if any(view_name in self._view_chain_names(parent) for parent in resolution.parents):
+                    missing |= {name for name, inherited in resolution.fields.items()
+                                if not inherited.conflict and name not in self._declared_names(view_name)
+                                and self._definition_in(self._omni_supplier(resolution, name), name) != inherited.data}
             self._loop_fields_cache[view_name] = missing
         return self._loop_fields_cache[view_name]
+
+    def _view_chain_names(self, view_name: str) -> Set[str]:
+        """Every view `view_name` inherits from, itself included"""
+        resolution = self._view_resolution(view_name)
+        return {view_name} | set(resolution.ancestors if resolution is not None else ())
+
+    def _visible_through_extends(self, resolution: ViewExtendsResolution, name: str,
+                                 listed: Callable[[str, str], bool]) -> bool:
+        """
+        Whether the CSV shows an inherited field in the parent it comes from:
+        listed under that parent, or under the view that parent takes it from
+        in turn. A view that settles a conflict or declares the field itself
+        shows it only when it is listed there.
+        """
+        seen: Set[str] = set()
+        while resolution.view_name not in seen:
+            seen.add(resolution.view_name)
+            parent = self._supplier(resolution, name)
+            if parent is None:
+                return False
+            if name not in self._loop_fields(parent) - self._copied_fields(parent) and listed(parent, name):
+                return True
+            resolution = self._view_resolution(parent)
+            if (resolution is None or name in self._declared_names(parent) or name not in resolution.fields
+                    or resolution.fields[name].conflict):
+                return False
+        return False
+
+    def _supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
+        """
+        The view an inherited field comes from: the parent Omni takes it
+        from, or the one behind a link that closes a loop and is not written
+        """
+        if field_name in self._loop_fields(resolution.view_name):
+            return resolution.fields[field_name].via
+        return self._omni_supplier(resolution, field_name)
+
+    def _omni_supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
+        """
+        The parent Omni takes an inherited field from: the first one in the
+        written `extends:` that has it. A template that only gets the field
+        through a loop does not have it in Omni. Following it never leads
+        back, because the links that close a loop are not written.
+        """
+        return next((parent for parent in self._omni_parents(resolution)
+                     if self._definition_in(parent, field_name) is not None
+                     and field_name not in self._loop_fields(parent) - self._copied_fields(parent)), None)
+
+    def _definition_in(self, view_name: Optional[str], field_name: str) -> Optional[Dict]:
+        """The definition `view_name` has for a field when it is resolved on its own, None when it has none"""
+        if view_name is None:
+            return None
+        # The first definition when one file holds several, as `resolve_view_extends` reads it
+        view, resolution = self._load_views()[0][view_name][0], self._view_resolution(view_name)
+        inherited = resolution.fields.get(field_name) if resolution is not None else None
+        _, own = {**own_fields(view), **own_filter_fields(view)}.get(field_name, (None, None))
+        if inherited is None:
+            return own
+        return {**inherited.data, **(own or {})}
 
     def _declared_names(self, view_name: str) -> Set[str]:
         """Names of the fields, parameters and filter-only fields the view itself declares"""
@@ -1373,7 +1446,7 @@ class MigrationOrchestrator:
             if field_name not in fields:
                 continue
             data = fields[field_name]
-            origin = self._filter_origin(target_view, field_name)
+            origin = self._written_by(target_view, field_name)
             target = LiquidField(view=target_view, name=field_name, kind=kind,
                                  looker_type=data.get('type') or 'string', origin=origin, local=local)
             if kind == 'filter' and data.get('sql'):
@@ -1403,17 +1476,26 @@ class MigrationOrchestrator:
                                looker_type='time', timeframe=timeframe), None
         return None, f"`{ref}` is not a field of view `{target_view}`"
 
-    def _filter_origin(self, view_name: str, field_name: str) -> str:
-        """The view whose migration writes a parameter or filter-only field `view_name` has"""
+    def _written_by(self, view_name: str, field_name: str, seen: Tuple[str, ...] = ()) -> str:
+        """
+        The view whose migration writes a field, parameter or filter-only
+        field `view_name` has. `seen` holds the views already asked, so that a loop
+        of templates ends.
+        """
         declared = self._cached_view(view_name)
         resolution = self._view_resolution(view_name)
-        if declared is None or field_name in own_filter_fields(declared):
+        if declared is None or field_name in self._declared_names(view_name):
             return view_name
         if resolution is None or resolution.problem or field_name not in resolution.fields:
             return view_name
         inherited = resolution.fields[field_name]
         # Parents that disagree, or a link left out of a loop: the view writes the field itself
-        return view_name if inherited.conflict or field_name in self._copied_fields(view_name) else inherited.origin
+        if inherited.conflict or field_name in self._copied_fields(view_name):
+            return view_name
+        supplier = self._supplier(resolution, field_name)
+        if supplier is None or supplier in seen:
+            return inherited.origin
+        return self._written_by(supplier, field_name, seen + (view_name,))
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1433,13 +1515,28 @@ class MigrationOrchestrator:
                               "string, and an Omni filter-only field has one type")
         return ('column' if 'identifier' in forms else 'string'), None
 
-    @staticmethod
-    def _sql_blocks(view: LookerView) -> List[str]:
-        """Every SQL block of a view that Liquid is translated in"""
-        blocks = [(view.derived_table or {}).get('sql')]
-        for fields in (view.dimensions, view.dimension_groups, view.measures):
-            blocks.extend(data.get('sql') for data in fields.values())
+    def _sql_blocks(self, view: LookerView) -> List[str]:
+        """
+        Every SQL block that is written with the view and that Liquid is
+        translated in: its fields, and the derived table it reads (its own or
+        inherited). A template writes no derived table.
+        """
+        blocks = [data.get('sql') for fields in (view.dimensions, view.dimension_groups, view.measures)
+                  for data in fields.values()]
+        if not self._view_template_decision(view)[0]:
+            blocks.append(self._derived_sql(view.view_name))
         return [sql for sql in blocks if isinstance(sql, str)]
+
+    def _derived_sql(self, view_name: str) -> str:
+        """SQL of the derived table a view reads, its own or inherited; '' when it has none"""
+        view, resolution = self._cached_view(view_name), self._view_resolution(view_name)
+        if view is None:
+            return ''
+        source = view
+        if not (view.derived_table or view.sql_table_name):
+            source = resolution.source if resolution is not None and not resolution.problem else None
+        sql = (source.derived_table or {}).get('sql') if source is not None else None
+        return sql if isinstance(sql, str) else ''
 
     def _liquid_usage(self) -> Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]]:
         """
@@ -1449,7 +1546,8 @@ class MigrationOrchestrator:
 
         `form` says how a `type: unquoted` parameter is used at that place:
         'identifier', 'literal' or None (see `unquoted_use_form`). Every view
-        is read with the fields it inherits. Computed once per run.
+        is read with the fields and the derived table it inherits. Computed
+        once per run.
         """
         if self._liquid_usage_cache is None:
             usage: Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]] = {}
@@ -1657,9 +1755,11 @@ class MigrationOrchestrator:
             written = name in omni_dimensions or name in omni_measures or name in (omni_filters or {})
             parents = ', '.join(f"`{parent}`" for parent in inherited.conflict)
             lines.append(
-                f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the last "
-                f"(`{inherited.conflict[-1]}`), Omni would use the first (`{inherited.conflict[0]}`). "
-                + (f"Written into this view with the Looker definition, tagged `{RESOLVED_FROM_EXTENDS_TAG}`."
+                f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the definition last "
+                f"declared in `{inherited.origin}`, Omni would use the first parent (`{inherited.conflict[0]}`). "
+                # A parameter or filter-only field has no tags in Omni
+                + ("Written into this view with the Looker definition"
+                   + ("." if inherited.kind in FILTER_KINDS else f", tagged `{RESOLVED_FROM_EXTENDS_TAG}`.")
                    if written else "NOT written: the Looker definition could not be converted (see Not Converted).")
             )
         report_builder.add_advanced_feature(
@@ -1939,10 +2039,11 @@ class MigrationOrchestrator:
         """Report a resolved `extends:` chain and what it brings that is not carried"""
         parents = self._omni_parents(resolution)
         through_loop = self._loop_fields(looker_view.view_name)
+        written_here = through_loop | self._declared_names(looker_view.view_name)
         origins: Dict[str, List[str]] = {}
         for name, inherited in sorted(resolution.fields.items()):
-            if name not in through_loop:
-                origins.setdefault(inherited.origin, []).append(name)
+            if name not in written_here and not inherited.conflict:
+                origins.setdefault(self._written_by(looker_view.view_name, name), []).append(name)
         details = [
             f"`extends: [{', '.join(parents)}]` written to the view (same order as Looker)." if parents
             else "`extends:` not written: every parent is part of a loop (see Circular extends).",
@@ -2417,8 +2518,10 @@ class MigrationOrchestrator:
                     f"`{by}` redeclares join `{join}` inherited from `{inherited_from}` without all of its parameters. "
                     f"The parameters it leaves out were kept from `{inherited_from}`; verify the merged join."
                 ))
-        for attribute, by, inherited_from in resolution.overridden_settings:
-            if attribute == 'access_filters':
+        by = resolution.explore.sources.get('access_filters')  # the last one to set them: the ones written
+        replaced = [origin for attribute, _, origin in resolution.overridden_settings if attribute == 'access_filters']
+        for inherited_from in dict.fromkeys(replaced):
+            if inherited_from != by:
                 manual.append((
                     "Access filters: child replaces the parent's",
                     f"Both `{by}` and `{inherited_from}` define access_filter. Only those of `{by}` were written; "
@@ -3658,6 +3761,11 @@ class MigrationOrchestrator:
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
             if name != current_view and self._is_query_view(name):
+                # A reference in a comment is written like any other, and is no loop
+                if not _in_comment(sql, match) and current_view in self._derived_tables_read_by(name):
+                    problems.append(f"`{reference}`: view `{name}` reads this view back, directly or through other "
+                                    f"derived tables")
+                    return match.group(0)
                 if name not in nested:
                     nested.append(name)
                 return f"${{{name}}}"
@@ -3715,10 +3823,27 @@ class MigrationOrchestrator:
             )
         return schema
 
+    def _derived_tables_read_by(self, view_name: str) -> Set[str]:
+        """Every view the derived table of `view_name` reads through SQL_TABLE_NAME, at any depth"""
+        found: Set[str] = set()
+        queue = [view_name]
+        while queue:
+            sql = self._derived_sql(queue.pop())
+            for name in {match.group(1) for match in _SQL_TABLE_NAME_RE.finditer(sql) if not _in_comment(sql, match)}:
+                if name not in found:
+                    found.add(name)
+                    queue.append(name)
+        return found
+
     def _nested_source(self, view_name: str) -> Tuple[Optional[str], Optional[str]]:
-        """(schema, None) when the source of a derived table converts, else (None, reason)"""
+        """
+        (schema, None) when the source of a derived table converts, else
+        (None, reason). (None, None) when it is being checked already: only
+        references in comments lead back, `_substitute_table_references`
+        stops the others.
+        """
         if view_name in self._source_stack:
-            return None, "it reads itself through another derived table"
+            return None, None
         resolution = self._view_resolution(view_name)
         source = resolution.source if resolution is not None and not resolution.problem else None
         self._source_stack.append(view_name)

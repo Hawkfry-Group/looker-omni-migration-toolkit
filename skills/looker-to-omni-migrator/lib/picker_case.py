@@ -28,14 +28,14 @@ and gives the reason when it does not. `liquid_translator` writes the CASE.
 ## What is refused
 
 - A branch that is a piece of SQL and not a value: a clause, a list, an
-  alias, `DISTINCT x`, `AND x = 1`, a column position of GROUP BY.
+  alias (with or without AS), `DISTINCT x`, `AND x = 1`, a column position of GROUP BY.
 - A block that stands for a condition (after WHERE, ON, AND, WHEN...), a
   table, a function name or a date part. A CASE is valid SQL after WHERE, but
   the warehouse can no longer use the condition to skip partitions.
 """
 
 import re
-from typing import List, NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Tuple
 
 
 class Token(NamedTuple):
@@ -55,7 +55,7 @@ _TOKEN_RE = re.compile(
     r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
     r"|(?P<string>'(?:[^'\\]|''|\\.)*')"
     r"|(?P<quoted>\"[^\"]*\"|`[^`]*`)"
-    r"|(?P<number>\d+(?:\.\d+)?)"
+    r"|(?P<number>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"|(?P<word>[A-Za-z_][\w$]*)"
     r"|(?P<op>::|<=|>=|<>|!=|\|\||\S)",
     re.DOTALL
@@ -77,6 +77,12 @@ _DATE_FUNCTIONS = {'DATE_TRUNC', 'DATETIME_TRUNC', 'TIMESTAMP_TRUNC', 'TRUNC', '
                    'LAST_DAY'}
 _DATE_PARTS = {'MILLENNIUM', 'CENTURY', 'DECADE', 'YEAR', 'ISOYEAR', 'QUARTER', 'MONTH', 'WEEK', 'ISOWEEK', 'DAY', 'DOW',
                'DOY', 'DAYOFWEEK', 'DAYOFYEAR', 'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', 'MICROSECOND', 'EPOCH'}
+# Operators written as words: a value follows them
+_WORD_OPERATORS = _BINARY_WORDS | {'SIMILAR', 'TO', 'RLIKE', 'REGEXP', 'GLOB', 'ESCAPE', 'COLLATE', 'DIV', 'MOD', 'OVER'}
+# Constants and the last word of a type name or of IS NULL
+_CONSTANTS = {'NULL', 'TRUE', 'FALSE', 'UNKNOWN', 'ISNULL', 'NOTNULL'}
+_TYPE_ENDS = {('DOUBLE', 'PRECISION'), ('CHARACTER', 'VARYING'), ('CHAR', 'VARYING'), ('BIT', 'VARYING'), ('TIME', 'ZONE')}
+_TYPED_LITERALS = {'DATE', 'TIME', 'DATETIME', 'TIMESTAMP', 'INTERVAL'}
 _SIMPLE_VALUE_RE = re.compile(r"\$\{[^}]*\}(?:\.\w+)?|\w+(?:\.\w+)*|'[^'\\]*'")
 
 
@@ -97,16 +103,23 @@ def branch_problem(text: str) -> Optional[str]:
     if any(token.kind == 'comment' for token in tokens):
         return "a branch holds a SQL comment"
     depth = cases = 0
+    outside: List[Token] = []  # the tokens outside parentheses, and each closing one
     for index, token in enumerate(tokens):
         if token.text in ('(', '['):
             depth += 1
         elif token.text in (')', ']'):
             depth -= 1
+            if not depth:
+                outside.append(token)
             if depth < 0:
                 return "a branch closes a parenthesis it does not open"
         elif depth:
             continue
-        elif token.word == 'CASE':
+        else:
+            outside.append(token)
+        if depth or token.text in (')', ']'):
+            continue
+        if token.word == 'CASE':
             cases += 1
         elif token.word == 'END' and cases:
             cases -= 1
@@ -123,7 +136,57 @@ def branch_problem(text: str) -> Optional[str]:
         return f"a branch starts with `{first.text}`, so it is a piece of SQL and not a value"
     if last.word in _BINARY_WORDS | {'NOT'} or last.text in _OPERATORS or last.text in ('.', '::'):
         return f"a branch ends with `{last.text}`, so it is a piece of SQL and not a value"
+    if len(outside) > 1 and _is_alias(outside):
+        return f"a branch ends with `{last.text}` after a complete value, so it looks like an alias"
     return None
+
+
+def _is_alias(tokens: List[Token]) -> bool:
+    """
+    True when the last token is a name right after a complete value
+    (`SUM(x) total`, with no AS). `tokens` holds no token from inside
+    parentheses: a pair is its closing one.
+    """
+    previous, last = tokens[-2], tokens[-1]
+    if last.kind not in ('word', 'quoted') or last.word in _CONSTANTS | {'END'}:
+        return False
+    if previous.end == last.start and previous.kind != 'op':
+        return False  # one literal in two tokens: 0xFF, r"^a"
+    if (previous.word, last.word) in _TYPE_ENDS or _ends_interval(tokens):
+        return False
+    if previous.kind != 'word':
+        return previous.kind in ('ref', 'string', 'quoted', 'number', 'liquid') or previous.text in (')', ']')
+    # A column (`t.date`), a type (`x::date`) or a first word such as `mod`, whatever the word means elsewhere
+    is_name = len(tokens) > 2 and tokens[-3].text in ('.', '::')
+    if previous.word == 'NOT' or (previous.word in _TYPED_LITERALS and last.text.startswith('"')):
+        return is_name
+    is_operator = (previous.word in _WORD_OPERATORS
+                   or (previous.word == 'ZONE' and len(tokens) > 3 and tokens[-3].word == 'TIME'))
+    return is_name or len(tokens) == 2 or not is_operator
+
+
+def _ends_interval(tokens: List[Token]) -> bool:
+    """True when the last token is the unit of an interval: `INTERVAL 1 DAY`, `INTERVAL -t.n DAYS`"""
+    if tokens[-1].word.rstrip('S') not in _DATE_PARTS:
+        return False
+    index = len(tokens) - 2
+    while index > 0 and (tokens[index].text in ('.', ')', '*', '/') or tokens[index].kind != 'op'):
+        is_call = tokens[index + 1].text == ')'  # DAYOFWEEK(d) is a function, not a unit
+        if tokens[index].word in {'INTERVAL', 'END'} or (tokens[index].word in _DATE_PARTS and not is_call):
+            break
+        index -= 1
+    if tokens[index].text in ('-', '+'):
+        index -= 1
+    return index >= 0 and index < len(tokens) - 2 and tokens[index].word == 'INTERVAL'
+
+
+def comment_spans(sql: str) -> List[Tuple[int, int]]:
+    """
+    (start, end) of every SQL comment, `# ...` included. Not exact: `#` is an
+    operator in some warehouses, and a dollar-quoted string can hold `--`.
+    """
+    line_end = [(token.start, (sql + '\n').index('\n', token.start)) for token in tokenize(sql) if token.text == '#']
+    return line_end + [(token.start, token.end) for token in tokenize(sql) if token.kind == 'comment']
 
 
 def position_problem(sql: str, start: int, end: int, branches: List[str]) -> Optional[str]:

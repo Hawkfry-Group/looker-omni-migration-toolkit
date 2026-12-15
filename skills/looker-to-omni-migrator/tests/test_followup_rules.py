@@ -627,6 +627,30 @@ view: order_totals { derived_table: { sql: SELECT * FROM ${order_facts.SQL_TABLE
 
 view: store_facts { derived_table: { sql: SELECT id FROM retail.stores ;; } }
 
+view: reads_back { derived_table: { sql: SELECT id FROM ${summary.SQL_TABLE_NAME} ;; } }
+
+view: reads_back_child { extends: [reads_back] }
+
+view: reads_back_later { derived_table: { sql: SELECT id FROM ${reads_back.SQL_TABLE_NAME} ;; } }
+
+view: comments_back { derived_table: { sql: SELECT id FROM shop.orders /* FROM ${summary.SQL_TABLE_NAME} */ ;; } }
+
+view: hash_comments_back { derived_table: { sql: SELECT id FROM shop.orders # FROM ${summary.SQL_TABLE_NAME}
+  ;; } }
+
+view: mentions_back {
+  derived_table: {
+    sql: SELECT id FROM shop.orders
+      -- FROM ${summary.SQL_TABLE_NAME} WHERE {% condition id %} id {% endcondition %}
+      ;;
+  }
+  dimension: id {}
+}
+
+view: loop_a { derived_table: { sql: SELECT id FROM ${loop_b.SQL_TABLE_NAME} ;; } }
+
+view: loop_b { derived_table: { sql: SELECT id FROM ${loop_a.SQL_TABLE_NAME} ;; } }
+
 view: regional { sql_table_name: shop.{{ _user_attributes['region'] }}_orders ;; }
 
 view: constant_table { sql_table_name: "@{schema}.orders" ;; }
@@ -699,6 +723,37 @@ view: summary {
         assert ' '.join(view['sql'].split()) == f"SELECT f.id FROM ${{{name}}} f JOIN shop.orders o ON f.id = o.id"
         assert "Derived Tables Read By This One" in report and f"Migrate these views too ({name})" in report
         assert not any("not converted automatically" in issue for issue in result.issues)
+
+    @pytest.mark.parametrize('name', ["reads_back", "reads_back_child", "reads_back_later"])
+    def test_derived_tables_that_read_each_other_are_blocked(self, tmp_path, name):
+        result, _, _ = table_view(tmp_path, f"SELECT id FROM ${{{name}.SQL_TABLE_NAME}}", expect_success=False)
+        assert not result.success and "reads this view back" in result.error_message
+        assert not (tmp_path / "out").exists()
+
+    def test_reference_in_a_removed_comment_is_not_a_loop(self, tmp_path):
+        result, view, _ = table_view(tmp_path, "SELECT id FROM ${mentions_back.SQL_TABLE_NAME}")
+        assert "${mentions_back}" in view['sql'] and not any("reads this view back" in i for i in result.issues)
+
+    @pytest.mark.parametrize('sql', [
+        "SELECT id FROM ${comments_back.SQL_TABLE_NAME}",
+        "SELECT id FROM ${hash_comments_back.SQL_TABLE_NAME} -- ${comments_back.SQL_TABLE_NAME}",
+        "SELECT id FROM shop.orders /* FROM ${comments_back.SQL_TABLE_NAME} */"])
+    def test_reference_in_a_kept_comment_is_not_a_loop(self, tmp_path, sql):
+        result, view, _ = table_view(tmp_path, sql)
+        assert "${comments_back}" in view['sql']
+        assert not any("derived table" in issue for issue in result.issues)
+
+    @pytest.mark.parametrize('text', ["$$\\s*--+$$", "$re$--$re$", '"""--"""', "r'\\'--'"])
+    def test_dashes_in_a_literal_never_lose_a_reference(self, tmp_path, text):
+        _, view, report = table_view(
+            tmp_path, f"SELECT REGEXP_REPLACE(id, {text}, '-') AS id FROM ${{store_facts.SQL_TABLE_NAME}}")
+        assert "${store_facts}" in view['sql'] and view['schema'] == 'retail'
+        assert "Migrate these views too (store_facts)" in report
+
+    def test_loop_between_the_derived_tables_a_view_reads_is_reported(self, tmp_path):
+        result, view, _ = table_view(tmp_path, "SELECT id FROM ${loop_a.SQL_TABLE_NAME}")
+        assert "${loop_a}" in view['sql']
+        assert any("loop_a" in issue and "reads this view back" in issue for issue in result.issues)
 
     def test_schema_comes_from_the_inner_derived_table(self, tmp_path):
         _, view, _ = table_view(tmp_path, "SELECT s.id FROM ${store_facts.SQL_TABLE_NAME} s")
