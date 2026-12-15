@@ -538,16 +538,19 @@ def resolve_explore_extends(
     Merge an explore with everything it inherits through `extends:`
 
     Parents are merged in list order (a later parent wins over an earlier
-    one), each parent after its own chain was resolved, and the explore
-    itself is applied last. `definitions` comes from `load_explores`.
+    one), each parent after its own chain, and the explore itself is applied
+    last. An explore shared by several branches (a diamond) is applied once,
+    before the explores that extend it, so an override in one branch is kept
+    when another branch only passes on the shared value. `definitions` comes
+    from `load_explores`.
 
     When a parent is missing, declared more than once, or the chain is
     circular, `problem` says why and `explore` is returned unchanged.
     """
     resolution = ExtendsResolution(explore=explore)
 
-    def resolve(current: ExploreInfo, path: Tuple[str, ...]) -> ExploreInfo:
-        merged: Optional[ExploreInfo] = None
+    def collect(current: ExploreInfo, path: Tuple[str, ...]) -> None:
+        """Add every explore `current` inherits from to `ancestors`, each once and after its own parents"""
         for parent_name in current.extends:
             if parent_name in path or parent_name == current.name:
                 raise _Unresolved("circular extends: " + ' → '.join(path + (current.name, parent_name)))
@@ -559,16 +562,19 @@ def resolve_explore_extends(
                     f"explore `{parent_name}` is defined more than once ("
                     + ', '.join(sorted({c.file_path for c in candidates})) + ")"
                 )
-            parent = resolve(candidates[0], path + (current.name,))
             if parent_name not in resolution.ancestors:
+                collect(candidates[0], path + (current.name,))
                 resolution.ancestors.append(parent_name)
-            merged = parent if merged is None else _merge_explores(merged, parent, resolution)
-        return current if merged is None else _merge_explores(merged, current, resolution)
 
     try:
-        resolution.explore = resolve(explore, ())
+        collect(explore, ())
     except _Unresolved as e:
         return ExtendsResolution(explore=explore, problem=str(e))
+    chain = [definitions[name][0] for name in resolution.ancestors] + [explore]
+    merged = chain[0]
+    for over in chain[1:]:
+        merged = _merge_explores(merged, over, resolution)
+    resolution.explore = merged
     return resolution
 
 
