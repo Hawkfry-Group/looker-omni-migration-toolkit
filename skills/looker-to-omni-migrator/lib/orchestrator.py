@@ -146,7 +146,6 @@ from .liquid_translator import (
     translate_liquid,
     unquoted_use_form,
 )
-from .picker_case import tokenize
 from .looker_parser import (
     LookerView,
     ViewExtendsResolution,
@@ -177,6 +176,7 @@ from .omni_models import (
     dimension_to_yaml_dict,
     measure_to_yaml_dict,
 )
+from .picker_case import comment_spans
 from .rule_applier import (
     MANUAL,
     ConversionResult,
@@ -254,6 +254,11 @@ class MigrationResult:
     # Every file written (or, in dry-run, that would be written)
     planned_files: List[Path] = field(default_factory=list)
     relationships_file_path: Optional[Path] = None
+
+
+def _in_comment(sql: str, match: 're.Match') -> bool:
+    """True when the match sits in a SQL comment"""
+    return any(start <= match.start() < end for start, end in comment_spans(sql))
 
 
 class MigrationOrchestrator:
@@ -378,7 +383,7 @@ class MigrationOrchestrator:
                                if name not in declared_names} if inheritance else {}
             # Parameters and filter-only fields this view writes, and the ones a parent writes
             filter_fields = own_filter_fields(looker_view)
-            inherited_filters = {name: self._filter_origin(view_name, name) for name, f in inheritance.fields.items()
+            inherited_filters = {name: self._written_by(view_name, name) for name, f in inheritance.fields.items()
                                  if f.kind in FILTER_KINDS and name not in filter_fields} if inheritance else {}
             print(f"      ✓ Found: {looker_view.file_path}")
             print(f"      ✓ Dimensions: {len(looker_view.dimensions)}")
@@ -939,9 +944,7 @@ class MigrationOrchestrator:
         seen: Set[str] = set()
         while resolution.view_name not in seen:
             seen.add(resolution.view_name)
-            # A copied field comes through the link that is not written
-            parent = (resolution.fields[name].via if name in self._copied_fields(resolution.view_name)
-                      else self._omni_supplier(resolution, name))
+            parent = self._supplier(resolution, name)
             if parent is None:
                 return False
             if listed(parent, name):
@@ -951,6 +954,15 @@ class MigrationOrchestrator:
                     or resolution.fields[name].conflict):
                 return False
         return False
+
+    def _supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
+        """
+        The view an inherited field comes from: the parent Omni takes it
+        from, or the one behind a link that closes a loop and is not written
+        """
+        if field_name in self._loop_fields(resolution.view_name):
+            return resolution.fields[field_name].via
+        return self._omni_supplier(resolution, field_name)
 
     def _omni_supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
         """
@@ -1433,7 +1445,7 @@ class MigrationOrchestrator:
             if field_name not in fields:
                 continue
             data = fields[field_name]
-            origin = self._filter_origin(target_view, field_name)
+            origin = self._written_by(target_view, field_name)
             target = LiquidField(view=target_view, name=field_name, kind=kind,
                                  looker_type=data.get('type') or 'string', origin=origin, local=local)
             if kind == 'filter' and data.get('sql'):
@@ -1463,15 +1475,15 @@ class MigrationOrchestrator:
                                looker_type='time', timeframe=timeframe), None
         return None, f"`{ref}` is not a field of view `{target_view}`"
 
-    def _filter_origin(self, view_name: str, field_name: str, seen: Tuple[str, ...] = ()) -> str:
+    def _written_by(self, view_name: str, field_name: str, seen: Tuple[str, ...] = ()) -> str:
         """
-        The view whose migration writes a parameter or filter-only field
-        `view_name` has. `seen` holds the views already asked, so that a loop
+        The view whose migration writes a field, parameter or filter-only
+        field `view_name` has. `seen` holds the views already asked, so that a loop
         of templates ends.
         """
         declared = self._cached_view(view_name)
         resolution = self._view_resolution(view_name)
-        if declared is None or field_name in own_filter_fields(declared):
+        if declared is None or field_name in self._declared_names(view_name):
             return view_name
         if resolution is None or resolution.problem or field_name not in resolution.fields:
             return view_name
@@ -1479,12 +1491,10 @@ class MigrationOrchestrator:
         # Parents that disagree, or a link left out of a loop: the view writes the field itself
         if inherited.conflict or field_name in self._copied_fields(view_name):
             return view_name
-        # A template of a loop gets it from the view that extends it, any other view from a parent. Either may write it
-        supplier = (inherited.via if field_name in self._loop_fields(view_name)
-                    else self._omni_supplier(resolution, field_name))
+        supplier = self._supplier(resolution, field_name)
         if supplier is None or supplier in seen:
             return inherited.origin
-        return self._filter_origin(supplier, field_name, seen + (view_name,))
+        return self._written_by(supplier, field_name, seen + (view_name,))
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1504,12 +1514,16 @@ class MigrationOrchestrator:
                               "string, and an Omni filter-only field has one type")
         return ('column' if 'identifier' in forms else 'string'), None
 
-    @staticmethod
-    def _sql_blocks(view: LookerView) -> List[str]:
-        """Every SQL block of a view that Liquid is translated in"""
-        blocks = [(view.derived_table or {}).get('sql')]
-        for fields in (view.dimensions, view.dimension_groups, view.measures):
-            blocks.extend(data.get('sql') for data in fields.values())
+    def _sql_blocks(self, view: LookerView) -> List[str]:
+        """
+        Every SQL block that is written with the view and that Liquid is
+        translated in: its fields, and the derived table it reads (its own or
+        inherited). A template writes no derived table.
+        """
+        blocks = [data.get('sql') for fields in (view.dimensions, view.dimension_groups, view.measures)
+                  for data in fields.values()]
+        if not self._view_template_decision(view)[0]:
+            blocks.append(self._derived_sql(view.view_name))
         return [sql for sql in blocks if isinstance(sql, str)]
 
     def _derived_sql(self, view_name: str) -> str:
@@ -1540,11 +1554,7 @@ class MigrationOrchestrator:
                 view = self._full_view(name)
                 if view is None:
                     continue
-                blocks = self._sql_blocks(view)
-                # A template passes the derived table on and does not write it
-                if not (view.derived_table or view.sql_table_name or self._view_template_decision(view)[0]):
-                    blocks.append(self._derived_sql(name))
-                for sql in blocks:
+                for sql in self._sql_blocks(view):
                     if not has_liquid(sql):
                         continue
                     for item in scan_liquid(sql)[0]:
@@ -2030,8 +2040,8 @@ class MigrationOrchestrator:
         through_loop = self._loop_fields(looker_view.view_name)
         origins: Dict[str, List[str]] = {}
         for name, inherited in sorted(resolution.fields.items()):
-            if name not in through_loop:
-                origins.setdefault(inherited.origin, []).append(name)
+            if name not in through_loop and not inherited.conflict:
+                origins.setdefault(self._written_by(looker_view.view_name, name), []).append(name)
         details = [
             f"`extends: [{', '.join(parents)}]` written to the view (same order as Looker)." if parents
             else "`extends:` not written: every parent is part of a loop (see Circular extends).",
@@ -3748,6 +3758,8 @@ class MigrationOrchestrator:
         def substitute(match):
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
+            if _in_comment(sql, match) and (name == current_view or self._is_query_view(name)):
+                return name  # a comment reads nothing: the name, and no reference
             if name != current_view and self._is_query_view(name):
                 if current_view in self._derived_tables_read_by(name):
                     problems.append(f"`{reference}`: view `{name}` reads this view back, directly or through other "
@@ -3815,9 +3827,8 @@ class MigrationOrchestrator:
         found: Set[str] = set()
         queue = [view_name]
         while queue:
-            # A comment reads nothing, and one that holds Liquid is removed
-            code = ' '.join(token.text for token in tokenize(self._derived_sql(queue.pop())) if token.kind != 'comment')
-            for name in _SQL_TABLE_NAME_RE.findall(code):
+            sql = self._derived_sql(queue.pop())
+            for name in {match.group(1) for match in _SQL_TABLE_NAME_RE.finditer(sql) if not _in_comment(sql, match)}:
                 if name not in found:
                     found.add(name)
                     queue.append(name)

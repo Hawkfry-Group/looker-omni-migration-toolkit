@@ -424,6 +424,22 @@ class TestViewExtends:
         result, _ = migrate(tmp_path, repo, "summary", [("id", "dimension")])
         assert result.success, result.error_message
 
+    def test_derived_table_of_a_template_does_not_type_the_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "x" } } }
+            view: right { parameter: pick { type: unquoted allowed_value: { value: "y" } } }
+            view: stored { extends: [left, right]
+              derived_table: { sql: SELECT id FROM {% parameter pick %} ;; }
+              dimension: id { primary_key: yes } }
+            view: middle { extension: required extends: [stored]
+              derived_table: { sql: SELECT '{% parameter pick %}' AS id ;; } }
+            view: summary { extends: [middle] parameter: pick { default_value: "y" } }
+        """)
+        for view, kind in (("stored", "column"), ("summary", "string")):
+            result, _ = migrate(tmp_path, repo, view, [("id", "dimension"), ("pick", "filter")])
+            assert result.success, result.error_message
+            assert load_yaml(tmp_path / "out" / "views" / f"{view}.query.view")["filters"]["pick"]["type"] == kind
+
     def test_parameter_listed_under_the_child_is_sent_to_the_view_that_writes_it(self, tmp_path):
         repo = make_repo(tmp_path, """
             view: left { parameter: pick { type: string label: "Left" } }
@@ -434,6 +450,7 @@ class TestViewExtends:
         result, _ = migrate(tmp_path, repo, "orders", [("region", "dimension"), ("pick", "filter")])
         text = '\n'.join(result.issues) + output(tmp_path, "orders")[1]
         assert "pick (from `middle`)" in text and "pick (from `right`)" not in text
+        assert "from `middle`: pick" in text and "from `right`: pick" not in text  # the inheritance summary agrees
 
     def test_conflict_report_says_tagged_only_for_fields_that_have_tags(self, tmp_path):
         repo = make_repo(tmp_path, """
