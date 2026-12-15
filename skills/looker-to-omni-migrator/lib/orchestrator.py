@@ -1657,8 +1657,8 @@ class MigrationOrchestrator:
             written = name in omni_dimensions or name in omni_measures or name in (omni_filters or {})
             parents = ', '.join(f"`{parent}`" for parent in inherited.conflict)
             lines.append(
-                f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the last "
-                f"(`{inherited.conflict[-1]}`), Omni would use the first (`{inherited.conflict[0]}`). "
+                f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the definition last "
+                f"changed in `{inherited.origin}`, Omni would use the first parent (`{inherited.conflict[0]}`). "
                 + (f"Written into this view with the Looker definition, tagged `{RESOLVED_FROM_EXTENDS_TAG}`."
                    if written else "NOT written: the Looker definition could not be converted (see Not Converted).")
             )

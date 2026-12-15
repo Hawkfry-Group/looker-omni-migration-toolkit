@@ -111,7 +111,44 @@ class TestResolveViewExtends:
             view: right { extends: [base_entity] }
             view: child { extends: [left, right] }
         """)
-        assert resolution.fields["status"].conflict == ["left", "right"]
+        status = resolution.fields["status"]
+        assert status.conflict == ["left", "right"]
+        # `right` only passes on what `left` already overrides
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.origin == "left"
+
+    def test_override_above_the_parent_survives_a_shared_grandparent(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: middle { extends: [base_entity] dimension: status { sql: LOWER(${TABLE}.status) ;; } }
+            view: left { extends: [middle] }
+            view: right { extends: [base_entity] }
+            view: child { extends: [left, right] }
+        """)
+        status = resolution.fields["status"]
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.origin == "middle"
+
+    def test_both_branches_of_a_diamond_override(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: left { extends: [base_entity]
+              dimension: status { sql: LOWER(${TABLE}.status) ;; }
+              dimension: amount { label: "Left" } }
+            view: right { extends: [base_entity]
+              dimension: status { label: "Right" }
+              dimension: amount { label: "Right" } }
+            view: child { extends: [left, right] }
+        """)
+        status, amount = resolution.fields["status"], resolution.fields["amount"]
+        # Different parameters: both overrides are kept. The same one: the last parent wins
+        assert status.data["sql"] == "LOWER(${TABLE}.status)" and status.data["label"] == "Right"
+        assert amount.data["label"] == "Right" and amount.origin == "right"
+
+    def test_table_overridden_in_one_branch_of_a_diamond(self, tmp_path):
+        resolution, _ = self.resolve(tmp_path, """
+            view: stored { sql_table_name: shop.stored ;; }
+            view: left { extends: [stored] sql_table_name: shop.left ;; }
+            view: right { extends: [stored] }
+            view: child { extends: [left, right] }
+        """)
+        assert resolution.source.sql_table_name == "shop.left" and resolution.source.origin == "left"
 
     @pytest.mark.parametrize("lkml, reason", [
         ("view: child { extends: [missing_parent] }", "`missing_parent` was not found"),
@@ -300,6 +337,18 @@ class TestViewExtends:
         assert "hidden" not in status
         assert "Extends Conflict" in report and "status" in report and "audit_fields" in report
         assert not any("CSV field 'status'" in issue for issue in result.issues)
+
+    def test_override_in_one_branch_of_a_diamond_is_written(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { extends: [base_entity] dimension: status { sql: LOWER(${TABLE}.status) ;; } }
+            view: right { extends: [base_entity] }
+            view: orders { extends: [left, right] sql_table_name: shop.orders ;; }
+        """)
+        result, _ = migrate(tmp_path, repo, "orders", [("status", "dimension")])
+        assert result.success, result.error_message
+        view, report = output(tmp_path, "orders")
+        assert view["dimensions"]["status"]["sql"] == "LOWER(status)"
+        assert "Looker uses the definition last changed in `left`" in report
 
     def test_conflict_field_outside_the_csv_is_written_hidden(self, tmp_path):
         repo = make_repo(tmp_path, CHILD)
