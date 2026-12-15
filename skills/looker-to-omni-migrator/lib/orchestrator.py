@@ -3370,6 +3370,7 @@ class MigrationOrchestrator:
                     sql = translation.sql
                     if translations is not None:
                         translations.append(translation)
+                    issues.extend(f"derived table: {MANUAL}: {item}" for item in translation.warnings)
                     templated = " Liquid was translated to Omni Mustache (see Liquid translated)."
                 # After the Liquid: a SQL comment removed with its Liquid takes its references with it
                 sql, substitutions, nested = self._substitute_table_references(sql, looker_view.view_name)

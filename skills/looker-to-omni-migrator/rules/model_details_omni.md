@@ -102,7 +102,7 @@ filters:
 - Filter-only field types: `string`, `number`, `timestamp`, `boolean`, `column`. There is no `date` type.
 - Keys the migrator writes: `type`, `label`, `description`, `group_label`, `hidden`, `suggestion_list` (items with `value` and an optional `label`), `suggest_from_field`, `default_filter`, `filter_single_select_only`.
 - The view name in a token is the Omni view that has the field. A view that extends another names itself.
-- Mustache has no equivalent of Liquid `{% if %}`: it cannot remove SQL text.
+- Mustache has no equivalent of Liquid `{% if %}`: it cannot remove SQL text. A choice between values can be written as `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END`, in SELECT and GROUP BY alike. With no value picked the token is NULL, so the CASE takes its ELSE.
 - `sql:` can read another query view by name: `FROM ${order_facts} f`. Omni writes that view's SQL in a CTE named after it. Not stated in Omni's documentation; checked on a live instance with joins, inside a CTE, over three levels, and with a `query:` view inside. `${view.SQL_TABLE_NAME}` and a bare view name are both errors.
 
 ### 2.3 Template views and `extends`

@@ -879,6 +879,7 @@ class RuleApplier:
             warnings.append(f"{MANUAL}: {translation.reason}")
             return None, translation
         changes.extend(f"Liquid translated: {item}" for item in translation.translated)
+        warnings.extend(f"{MANUAL}: {item}" for item in translation.warnings)
         return translation.sql, translation
 
     def _liquid_references(
@@ -1048,7 +1049,7 @@ class RuleApplier:
             return self._failed(changes, warnings, dropped=dropped)
         changes.extend(sql_changes)
         warnings.extend(sql_warnings)
-        if sql_warnings:
+        if sql_warnings or (liquid and liquid.warnings):
             risk_level = "MEDIUM"
 
         dependencies = self.extract_dependencies(sql_clean) - {field_name}
@@ -1172,7 +1173,7 @@ class RuleApplier:
                 return self._failed(changes, warnings, dropped=dropped)
             changes.extend(sql_changes)
             warnings.extend(sql_warnings)
-            if sql_warnings:
+            if sql_warnings or (liquid and liquid.warnings):
                 risk_level = "MEDIUM"
         else:
             sql_clean = ''
@@ -1332,7 +1333,7 @@ class RuleApplier:
             warnings.append(f"{MANUAL}: {e}")
             return self._failed(changes, warnings, dropped=dropped)
         warnings.extend(sql_warnings)
-        if sql_warnings:
+        if sql_warnings or (liquid and liquid.warnings):
             risk_level = "MEDIUM"
 
         is_standard_sql = sql_clean in (field_name, f'${{{field_name}}}')

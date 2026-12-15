@@ -106,7 +106,8 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | `{% date_start f %}`, `{% date_end f %}` | `{{ filters.view.f.range_start }}`, `{{ filters.view.f.range_end }}` |
 | `{{ view.f._in_query }}`, `._is_selected`, `._is_filtered` | `{{ view.f.in_query }}`, `.is_selected`, `.is_filtered` |
 | `{{ _user_attributes['x'] }}` | `{{ omni_attributes.x }}` |
-| `{% if %}`, `{% assign %}`, loops, Liquid filters | not converted; the SQL block is left out and the construct is named in the report |
+| `{% if view.p._parameter_value == 'a' %} x {% else %} y {% endif %}`, where each branch is one value | `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END` |
+| any other `{% if %}`, `{% assign %}`, loops, Liquid filters | not converted; the SQL block is left out and the construct is named in the report |
 | view `extends: [a, b]` | view `extends: [a, b]`; a field the parents define differently is written into the child (Looker: last parent wins, Omni: first) and tagged `resolved_from_extends` |
 | view `extension: required`, or a view with no table that is only extended | view `template: true`, without `schema` and `table_name` |
 | explore `join` | topic join plus an entry under the topic's `relationships:` |
@@ -148,7 +149,7 @@ Full rules: [rules/migration_rules.md](rules/migration_rules.md).
 - References to Looker timeframe fields other than `date` and `raw` (for example `${created_month}`) are reported, not rewritten.
 - Fields that reference a join alias are written by explore mode, which has no scope CSV: they are visible unless Looker hides them.
 - Topic names must be unique in an Omni model. Use `--topic-prefix` when two Looker models have explores of the same name. An explore whose base alias is also the name of another view is not migrated.
-- Liquid converts only in derived table SQL and field `sql:`, only for the constructs in the table above, and only when every construct of the SQL block converts. `{% if %}`, `{% assign %}`, loops and Liquid filters stay manual, as does a `type: unquoted` parameter that is not clearly a whole identifier or a quoted string.
+- Liquid converts only in derived table SQL and field `sql:`, only for the constructs in the table above, and only when every construct of the SQL block converts. An `{% if %}` that is not a choice between values by parameter, `{% assign %}`, loops and Liquid filters stay manual, as does a `type: unquoted` parameter that is not clearly a whole identifier or a quoted string.
 - Not converted: `drill_fields`, `link`, `html`, `map_layer_name`, `case`, `tiers`, and `tier`/`location`/`distance` dimensions.
 - One view per run (no batch mode) and one topic per explore.
 

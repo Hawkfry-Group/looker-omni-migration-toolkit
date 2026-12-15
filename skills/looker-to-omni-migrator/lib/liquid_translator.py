@@ -15,6 +15,7 @@ a construct is only translated when its position in the SQL is understood.
 | `{{ view.f._in_query }}`, `._is_selected`, `._is_filtered` | `{{ view.f.in_query }}`, `.is_selected`, `.is_filtered` |
 | `{{ view._in_query }}` | `{{ view.in_query }}` |
 | `{{ _user_attributes['x'] }}` | `{{ omni_attributes.x }}` |
+| `{% if view.p._parameter_value == 'a' %} x {% else %} y {% endif %}` | `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END` |
 
 A parameter value is injected for `string`, `number` and `unquoted`
 parameters only (Omni's rendering of the other types is not confirmed).
@@ -22,8 +23,8 @@ Whitespace control (`{%- ... -%}`, `{{- ... -}}`) is accepted.
 
 ## All or nothing
 
-If ANY Liquid construct of a SQL block is outside the table (`{% if %}`,
-`{% assign %}`, loops, Liquid filters, any other `{{ ... }}`), is malformed,
+If ANY Liquid construct of a SQL block is outside the table (any other
+`{% if %}`, `{% assign %}`, loops, Liquid filters, any other `{{ ... }}`), is malformed,
 is nested, sits where it cannot be translated exactly, or names a field that
 cannot be resolved, the whole block is left unconverted:
 `LiquidTranslation.sql` is None and `blockers` names every construct that
@@ -67,7 +68,9 @@ else:
 
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from .picker_case import branch_problem, is_simple_value, position_problem
 
 _IDENT = r'[A-Za-z_][A-Za-z0-9_]*'
 _REF = _IDENT + r'(?:\.' + _IDENT + r')?'
@@ -107,6 +110,8 @@ _ASSIGN_TAGS = {'assign', 'capture', 'endcapture', 'increment', 'decrement'}
 _LOOP_TAGS = {'for', 'endfor', 'break', 'continue', 'cycle', 'tablerow', 'endtablerow'}
 
 _USER_ATTRIBUTE_RE = re.compile(r"""_user_attributes\[\s*(?:'(""" + _IDENT + r""")'|"(""" + _IDENT + r""")")\s*\]""")
+# `{% if view.p._parameter_value == 'x' %}`: the one condition that is translated
+_PICKER_RE = re.compile(r"""(""" + _REF + r""")\._parameter_value\s*==\s*(?:'([^']*)'|"([^"]*)")""")
 _OUTPUT_FIELD_RE = re.compile(r'(' + _REF + r')\.(_parameter_value|_in_query|_is_selected|_is_filtered)')
 _TABLE_SOURCE_RE = re.compile(r'\b(?:FROM|JOIN)\s+$', re.IGNORECASE)
 _TABLE_PREFIX = '${TABLE}.'
@@ -151,7 +156,8 @@ class LiquidConstruct:
     """One Liquid tag (`{% ... %}`) or output (`{{ ... }}`) found in a SQL string"""
     raw: str
     kind: str  # condition, endcondition, parameter, parameter_value, date_start, date_end,
-    #            in_query, is_selected, is_filtered, user_attribute or other
+    #            in_query, is_selected, is_filtered, user_attribute, if, elsif, else, endif or other
+    #            (an if or elsif that does more than compare a parameter with a value is `other`)
     ref: Optional[str]  # field or view reference, or the user attribute name
     start: int
     end: int
@@ -161,6 +167,7 @@ class LiquidConstruct:
     wrapped: bool = False  # the quotes hold this construct and nothing else
     quote_span: Optional[Tuple[int, int]] = None  # (opening quote, after the closing quote) when wrapped
     comment_span: Optional[Tuple[int, int]] = None  # (start, end) of the SQL comment it sits in
+    value: Optional[str] = None  # if and elsif: the text the parameter is compared with
 
 
 @dataclass
@@ -171,6 +178,7 @@ class LiquidTranslation:
     translated: List[str] = field(default_factory=list)  # "`looker` → `omni`", for the report
     fields: List[LiquidField] = field(default_factory=list)  # every field referenced
     attributes: List[str] = field(default_factory=list)  # user attributes referenced
+    warnings: List[str] = field(default_factory=list)  # what a person has to fix in the translated SQL
 
     @property
     def reason(self) -> str:
@@ -250,6 +258,13 @@ def _classify(raw: str, start: int) -> LiquidConstruct:
             return construct('endcondition', None, "`{% endcondition %}`")
         if not name:
             return construct('other', None, "`{% %}` (empty tag)")
+        picker = _PICKER_RE.fullmatch(inner[len(name):].strip()) if name in ('if', 'elsif') else None
+        if picker:
+            item = construct(name, picker.group(1), _other_tag_label(name))
+            item.value = picker.group(2) if picker.group(2) is not None else picker.group(3)
+            return item
+        if name in ('else', 'endif') and len(words) == 1:
+            return construct(name, None, _other_tag_label(name))
         return construct('other', None, _other_tag_label(name))
 
     if '|' in inner:
@@ -574,6 +589,109 @@ def _parameter_replacement(sql: str, item: LiquidConstruct, target: LiquidField,
     return None
 
 
+def _picker_block(sql: str, constructs: List[LiquidConstruct],
+                  start: int) -> Tuple[List[LiquidConstruct], Optional[str]]:
+    """
+    The tags of the `{% if %}` block opened by `constructs[start]`, as
+    (tags from `{% if %}` to `{% endif %}`, None), or ([], reason) when the
+    block has no CASE equivalent (see `picker_case`)
+    """
+    tags = [constructs[start]]
+    for item in constructs[start + 1:]:
+        name = _TAG_NAME_RE.match(item.raw)
+        if item.kind == 'if' or (item.kind == 'other' and name and name.group(1) in _BLOCK_OPENERS):
+            return [], "another block is nested inside"
+        if item.kind == 'other' and name and name.group(1) == 'elsif':
+            return [], "a branch tests something other than a parameter value"
+        if item.kind not in ('elsif', 'else', 'endif'):
+            continue
+        if tags[-1].kind == 'else' and item.kind != 'endif':
+            return [], f"`{{% {item.kind} %}}` after `{{% else %}}`"
+        tags.append(item)
+        if item.kind == 'endif':
+            break
+    if tags[-1].kind != 'endif':
+        return [], "no `{% endif %}` closes it"
+    if any(tag.context != 'code' for tag in tags):
+        return [], "it sits inside a quoted string, quoted identifier or SQL comment"
+    branches = [sql[tag.end:following.start] for tag, following in zip(tags, tags[1:])]
+    for branch in branches:
+        problem = branch_problem(branch)
+        if problem:
+            return [], problem
+    problem = position_problem(sql, tags[0].start, tags[-1].end, branches)
+    return ([], problem) if problem else (tags, None)
+
+
+def _picker_test(item: LiquidConstruct, context: LiquidContext) -> Tuple[Optional[LiquidField], str]:
+    """
+    (parameter, SQL comparison) for an `{% if %}` or `{% elsif %}` that
+    compares a parameter with a value, or (None, reason)
+
+    Looker renders `_parameter_value` with its quotes for a `string`
+    parameter and without them for an `unquoted` one, so `"'x'"` is the only
+    text that can match the first and `'x'` the second.
+    """
+    target, reason = context.field(item.ref)
+    if target is None:
+        return None, reason
+    if target.kind != 'parameter':
+        return None, f"`{item.ref}` is a {target.kind.replace('_', ' ')}, not a parameter"
+    if target.looker_type not in ('string', 'unquoted'):
+        return None, f"comparing a `type: {target.looker_type}` parameter is not confirmed to work the same way"
+    if target.problem:
+        return None, target.problem
+    if target.omni_type != 'string':
+        return None, (f"`{item.ref}` is also used as a column name, so its filter-only field is written with "
+                      f"`type: {target.omni_type}` and cannot be compared with text")
+    value, quoted = item.value, re.fullmatch(r"'(.*)'", item.value)
+    if bool(quoted) != (target.looker_type == 'string'):
+        return None, (f"`{item.value}` never matches a `type: {target.looker_type}` parameter in Looker, which compares "
+                      f"the value {'with' if target.looker_type == 'string' else 'without'} its quotes")
+    value = quoted.group(1) if quoted else value
+    if not value or re.search(r"['\\{}]", value):
+        return None, f"the value `{item.value}` is empty or holds a quote, a backslash or a brace"
+    return target, f"{{{{ filters.{target.token}.value }}}} = '{value}'"
+
+
+def _branch_type(branch: str, context: LiquidContext) -> Optional[str]:
+    """'text', 'number', 'date' or 'yesno' for a literal or a single `${field}`, None when it is not known"""
+    branch = branch.strip()
+    if re.fullmatch(r"'[^']*'", branch):
+        return 'text'
+    if re.fullmatch(r"\d+(\.\d+)?", branch):
+        return 'number'
+    reference = re.fullmatch(r"\$\{(" + _REF + r")\}", branch)
+    target = context.field(reference.group(1))[0] if reference else None
+    if target is None or target.kind not in ('dimension', 'dimension_group'):
+        return None
+    if target.kind == 'dimension_group':
+        return 'date' if target.timeframe in ('date', 'time', 'raw') else None
+    return {'string': 'text', 'number': 'number', 'date': 'date', 'date_time': 'date', 'time': 'date',
+            'yesno': 'yesno'}.get(target.looker_type)
+
+
+def _mixed_types(branches: List[str], context: LiquidContext) -> Optional[str]:
+    """
+    Warning for a CASE whose branches have different types, None when none is known
+
+    Looker sends one branch to the warehouse. A CASE sends them all, so one
+    date among text branches fails the query whichever value is picked.
+    """
+    found: Dict[str, List[str]] = {}
+    for branch in branches:
+        kind = _branch_type(branch, context)
+        if kind and branch.strip() not in found.setdefault(kind, []):
+            found[kind].append(branch.strip())
+    if len(found) < 2:
+        return None
+    usual = max(found, key=lambda kind: len(found[kind]))
+    shown = '; '.join(f"{kind}: {', '.join(f'`{branch}`' for branch in found[kind])}" for kind in found if kind != usual)
+    return (f"the branches of the CASE have different types in the LookML. Most are {usual}, these are not: {shown}. "
+            f"A warehouse that needs one type for all branches (such as Redshift) refuses the query whichever value is "
+            f"picked: cast them to {usual}")
+
+
 def translate_liquid(sql: str, context: Optional[LiquidContext] = None) -> LiquidTranslation:
     """
     Translate the Liquid of one SQL block to Omni Mustache
@@ -594,6 +712,7 @@ def translate_liquid(sql: str, context: Optional[LiquidContext] = None) -> Liqui
     constructs, blockers = scan_liquid(sql)
     replacements: List[_Replacement] = []
     translated: List[str] = []
+    warnings: List[str] = []
     fields: List[LiquidField] = []
     attributes: List[str] = []
 
@@ -609,6 +728,36 @@ def translate_liquid(sql: str, context: Optional[LiquidContext] = None) -> Liqui
             blockers.append(f"{item.label}: inside a quoted string, quoted identifier or SQL comment")
         return item.context == 'code'
 
+    def picker_case(tags: List[LiquidConstruct]):
+        """Replace the tags of a block with the pieces of a CASE; the SQL between them stays"""
+        line, indent = ' ', ''
+        if '\n' in sql[tags[0].start:tags[-1].end]:
+            # One branch per line, aligned with the line the block starts on
+            current = sql[sql.rfind('\n', 0, tags[0].start) + 1:tags[0].start]
+            line, indent = '\n' + current[:len(current) - len(current.lstrip())], '  '
+        closing = ''
+        for tag, following in zip(tags, tags[1:] + [None]):
+            start, end = tag.start, tag.end
+            if tag.kind != 'if':
+                start -= len(sql[:start]) - len(sql[:start].rstrip())
+            if tag.kind == 'endif':
+                replace(tag, 'END', _Replacement(start, end, f"{closing}{line}END"))
+                continue
+            branch = sql[end:following.start]
+            end += len(branch) - len(branch.lstrip())
+            opening, after = ('', '') if is_simple_value(branch) else ('(', ')')
+            target, test = (None, '') if tag.kind == 'else' else _picker_test(tag, context)
+            text = 'ELSE' if tag.kind == 'else' else f"WHEN {test} THEN"
+            lead = f"CASE{line}" if tag.kind == 'if' else f"{closing}{line}"
+            replace(tag, text, _Replacement(start, end, f"{lead}{indent}{text} {opening}"), target)
+            closing = after
+        mixed = _mixed_types([sql[tag.end:following.start] for tag, following in zip(tags, tags[1:])], context)
+        if mixed:
+            warnings.append(mixed)
+        translated.append("Liquid conditional written as `CASE`: check that every branch returns the same type. With "
+                          "no `{% else %}`, a value that matches no branch gives NULL")
+
+    case_tags: Set[int] = set()  # start of every tag written as part of a CASE
     index = 0
     while index < len(constructs):
         item = constructs[index]
@@ -616,6 +765,22 @@ def translate_liquid(sql: str, context: Optional[LiquidContext] = None) -> Liqui
 
         if item.kind == 'other':
             blockers.append(item.label)
+
+        elif item.kind == 'if':
+            tags, problem = _picker_block(sql, constructs, index - 1)
+            for tag in tags:
+                if problem is None and tag.kind in ('if', 'elsif'):
+                    target, reason = _picker_test(tag, context)
+                    problem = None if target is not None else reason
+            if problem is not None:
+                blockers.append(f"`{{% if %}}` (conditional logic with no CASE equivalent: {problem})")
+                continue
+            picker_case(tags)
+            case_tags |= {tag.start for tag in tags}
+
+        elif item.kind in ('elsif', 'else', 'endif'):
+            if item.start not in case_tags:
+                blockers.append(item.label)
 
         elif item.kind == 'condition':
             closing = constructs[index] if index < len(constructs) else None
@@ -683,7 +848,7 @@ def translate_liquid(sql: str, context: Optional[LiquidContext] = None) -> Liqui
     left = find_looker_liquid(result)
     if left:
         return LiquidTranslation(sql=None, blockers=[f"Liquid left after translation ({', '.join(left)})"])
-    return LiquidTranslation(sql=result, translated=translated, fields=fields,
+    return LiquidTranslation(sql=result, translated=translated, fields=fields, warnings=warnings,
                              attributes=list(dict.fromkeys(attributes)))
 
 

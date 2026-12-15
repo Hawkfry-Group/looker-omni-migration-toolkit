@@ -116,7 +116,7 @@ filters:
 ```
 
 - The `filters:` block holds the view's parameters and filter-only fields. Ones the view inherits through `extends:` are written on the parent view, and the tokens still name this view.
-- The view converts only when every Liquid construct in the SQL has an exact equivalent (see [../rules/migration_rules.md](../rules/migration_rules.md), "Liquid in SQL"). One `{% if %}`, a tag embedded in a longer quoted string, or a reference that cannot be resolved stops the view, and the error names the construct.
+- The view converts only when every Liquid construct in the SQL has an exact equivalent (see [../rules/migration_rules.md](../rules/migration_rules.md), "Liquid in SQL"). One `{% if %}` that is more than a choice between values by parameter, a tag embedded in a longer quoted string, or a reference that cannot be resolved stops the view, and the error names the construct.
 - The report lists each construct under "Liquid translated". Create the user attributes it names in Omni.
 
 ## Native derived tables
