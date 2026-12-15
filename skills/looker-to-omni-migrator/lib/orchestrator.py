@@ -113,6 +113,8 @@ With `dry_run=True` nothing is written: planned files are printed and
 returned in `MigrationResult.planned_files`.
 """
 
+import contextlib
+import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,6 +152,7 @@ from .looker_parser import (
     ViewSource,
     effective_view,
     load_views,
+    loop_closing_parents,
     own_fields,
     own_filter_fields,
     resolve_view_extends,
@@ -163,6 +166,7 @@ from .field_restrictions import (
     looker_list,
 )
 from .omni_models import (
+    AggregateType,
     OmniDimension,
     OmniFilter,
     OmniMeasure,
@@ -216,6 +220,9 @@ DATE_FILTER_TIMEFRAMES = ('date', 'time', 'raw')
 _FIELD_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\}')
 # The same reference as Omni writes it, with an optional timeframe: ${view.field[date]}
 _OMNI_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\[[a-z0-9_]+\])?\}')
+# Keys a field written again under an alias takes from the view file
+_INHERITED_PRESENTATION = {'label', 'description', 'group_label', 'tags', 'ai_context', 'synonyms', 'hidden'}
+
 _SQL_TABLE_NAME_RE = re.compile(r'\$\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\.SQL_TABLE_NAME\s*\}')
 _LOCAL_REF_RE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}')
 _IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_\-]*')
@@ -295,6 +302,9 @@ class MigrationOrchestrator:
         self._liquid_usage_cache: Optional[Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]]] = None
         self._field_info_cache: Dict[str, Optional[Tuple[Set[str], TimeGroups]]] = {}
         self._topic_scoped_cache: Dict[str, Dict[str, Set[str]]] = {}
+        self._loop_parents_cache: Optional[Dict[str, List[str]]] = None
+        self._loop_fields_cache: Dict[str, Set[str]] = {}
+        self._source_stack: List[str] = []  # derived tables whose source is being checked
 
         # Raises ValueError on duplicate grant names
         self.access_grants = load_access_grants(str(looker_repo))
@@ -359,7 +369,10 @@ class MigrationOrchestrator:
             inherited = self._inherited_exposure(inheritance) if inheritance else {}
             # Inherited fields whose Mustache tokens must name this view, not the parent
             retargeted = self._retargeted_fields(declared_view, inheritance, inherited) if inheritance else set()
-            looker_view = effective_view(declared_view, inheritance, also=retargeted) if inheritance else declared_view
+            # Inherited fields that reach this view only through a link left out of `extends:`
+            copied = self._copied_fields(view_name) if inheritance else set()
+            looker_view = (effective_view(declared_view, inheritance, also=retargeted | copied)
+                           if inheritance else declared_view)
             declared_names = set(own_fields(declared_view)) | set(own_filter_fields(declared_view))
             resolved_fields = {name: f for name, f in inheritance.conflicts.items()
                                if name not in declared_names} if inheritance else {}
@@ -389,8 +402,8 @@ class MigrationOrchestrator:
             in_scope_names: Set[str] = set().union(*scope.values())
             # A field rewritten from a parent keeps the visibility the CSV gives it there
             parent_scope: Dict[str, Set[str]] = {}
-            for name in sorted(retargeted):
-                origin = inherited[name].origin
+            for name in sorted(retargeted | copied):
+                origin = inheritance.fields[name].origin
                 if origin not in parent_scope:
                     parent_scope[origin] = {row.get('field') for row in load_and_filter_csv(
                         str(self.csv_path), owner, phase, origin)}
@@ -513,7 +526,7 @@ class MigrationOrchestrator:
                     result.omni_field.tags = [PROVENANCE_TAG]
                     hidden_count += 1
                     report_builder.add_not_converted(name, "Not in CSV scope - added with hidden: true")
-                if name in resolved_fields or name in retargeted:
+                if name in resolved_fields or name in retargeted or name in copied:
                     result.omni_field.tags = list(result.omni_field.tags) + [RESOLVED_FROM_EXTENDS_TAG]
 
                 target = omni_measures if kind == 'measure' else omni_dimensions
@@ -563,6 +576,21 @@ class MigrationOrchestrator:
                     action_required=f"Join {', '.join(views)} in every topic that uses these fields."
                 )
 
+            averages = sorted(name for name, measure in omni_measures.items()
+                              if measure.aggregate_type == AggregateType.AVERAGE)
+            if averages and not self.config.average_cast_type:
+                report_builder.add_advanced_feature(
+                    feature="Averages",
+                    status="INFO",
+                    details=f"Average measures written without a cast: {', '.join(averages)}. When a join can repeat "
+                            f"rows, Looker casts to a decimal type before it divides the sum by the count, and Omni "
+                            f"does not.",
+                    action_required="On a warehouse where an integer divided by an integer is an integer (such as "
+                                    "Redshift), compare the averages of whole-number columns in queries with joins. "
+                                    "If decimals are missing, set `average_cast_type` in the --config file and run "
+                                    "again."
+                )
+
             # Field-level access grants on every written field
             for prefixed_name, grants in (looker_view.field_access_grants or {}).items():
                 name = prefixed_name.split(':', 1)[-1]
@@ -605,8 +633,8 @@ class MigrationOrchestrator:
                 view_kwargs['template'] = True
             else:
                 view_kwargs['schema'] = schema
-            if inheritance:
-                view_kwargs['extends'] = list(inheritance.parents)
+            if inheritance and self._omni_parents(inheritance):
+                view_kwargs['extends'] = self._omni_parents(inheritance)
 
             view = OmniView(**view_kwargs)
             print(f"      ✓ Schema: {schema or '(none, template view)'}")
@@ -844,6 +872,65 @@ class MigrationOrchestrator:
             self._full_view_cache[view_name] = view
         return self._full_view_cache[view_name]
 
+    def _loop_parents(self) -> Dict[str, List[str]]:
+        """
+        {view: parents left out of its Omni `extends:`} because the link
+        closes a loop (see `loop_closing_parents`)
+
+        The main view of a loop keeps all its links: the one with a table or
+        derived table of its own, then the one an explore uses.
+        """
+        if self._loop_parents_cache is None:
+            definitions = self._load_views()[0]
+
+            def rank(name: str) -> Tuple[bool, bool, str]:
+                view = definitions[name][0]
+                return (not (view.sql_table_name or view.derived_table),
+                        name not in self._views_used_by_explores(), name)
+
+            self._loop_parents_cache = loop_closing_parents(definitions, rank)
+        return self._loop_parents_cache
+
+    def _omni_parents(self, resolution: ViewExtendsResolution) -> List[str]:
+        """The parents written in the Omni view's `extends:`, in Looker order"""
+        left_out = self._loop_parents().get(resolution.view_name, [])
+        return [parent for parent in resolution.parents if parent not in left_out]
+
+    def _loop_fields(self, view_name: str) -> Set[str]:
+        """
+        Fields the view inherits in Looker that no link written in its Omni
+        `extends:` brings: they come through a link that closes a loop, in
+        this view or in a template it extends. Empty for a view with no loop
+        in its chain. Read from the LookML alone.
+        """
+        if view_name not in self._loop_fields_cache:
+            resolution = self._view_resolution(view_name)
+            missing: Set[str] = set()
+            if resolution is not None and not resolution.problem:
+                missing = set(resolution.fields) - self._declared_names(view_name)
+                for parent in self._omni_parents(resolution):
+                    chain = self._view_resolution(parent)
+                    supplied = self._declared_names(parent) | set(chain.fields if chain is not None else ())
+                    missing -= supplied - (self._loop_fields(parent) - self._copied_fields(parent))
+            self._loop_fields_cache[view_name] = missing
+        return self._loop_fields_cache[view_name]
+
+    def _declared_names(self, view_name: str) -> Set[str]:
+        """Names of the fields, parameters and filter-only fields the view itself declares"""
+        view = self._cached_view(view_name)
+        return set() if view is None else set(own_fields(view)) | set(own_filter_fields(view))
+
+    def _copied_fields(self, view_name: str) -> Set[str]:
+        """
+        The `_loop_fields` the view writes itself, so that it is complete in
+        Omni. A template needs none of them: it is never queried, and the
+        view that extends it supplies them.
+        """
+        through_loop = self._loop_fields(view_name)
+        if not through_loop or self._view_template_decision(self._cached_view(view_name))[0]:
+            return set()
+        return through_loop
+
     @staticmethod
     def _field_kinds(looker_view: LookerView) -> Dict[str, Dict[str, Dict]]:
         return {
@@ -859,7 +946,8 @@ class MigrationOrchestrator:
         existing_fields: Dict,
         phase: int,
         verified: bool,
-        view_resolver: Optional[Any] = None
+        view_resolver: Optional[Any] = None,
+        goes_by: Optional[str] = None
     ) -> Tuple[RuleApplier, Dict[str, Tuple[str, ConversionResult]], Dict[str, str]]:
         """
         Convert every field of the view
@@ -872,7 +960,8 @@ class MigrationOrchestrator:
         `view_resolver` maps a name used in `${name.field}` to the real view
         it stands for (None when unknown). Explore mode passes the topic's
         own names; the default is the repo-wide alias map, where a name must
-        stand for a single view.
+        stand for a single view. `goes_by` is the alias this view has in that
+        topic (see `_liquid_context`).
 
         Returns:
             (rule applier, {field: (kind, result)}, {field: reason it cannot be written})
@@ -895,9 +984,10 @@ class MigrationOrchestrator:
             column_fields=self._column_fields(looker_view, existing_fields),
             field_types=field_types,
             type_resolver=lambda view, name: self._resolve_cross_view_type(view_resolver(view) or view, name),
-            liquid_context=self._liquid_context(looker_view.view_name),
+            liquid_context=self._liquid_context(looker_view.view_name, goes_by),
             time_groups=time_groups,
-            view_fields=lambda view: self._view_field_info(view_resolver(view))
+            view_fields=lambda view: self._view_field_info(view_resolver(view)),
+            average_cast_type=self.config.average_cast_type
         )
         inherited_measures = {name for name, exposed in inherited.items() if exposed.kind == 'measure'}
         all_dimension_names = (set(looker_view.dimensions) | set(looker_view.dimension_groups)
@@ -925,12 +1015,43 @@ class MigrationOrchestrator:
         The fields a view receives through a resolved `extends:` chain, as
         Omni sees them: for a name several parents supply, the first parent
         in the list wins.
+
+        A template of a loop also refers to fields of the main view that its
+        Omni `extends:` does not name (`_loop_fields`). The main view supplies
+        them when it extends the template, so they count as inherited.
         """
         inherited: Dict[str, ExposedField] = {}
-        for parent in resolution.parents:
+        for parent in self._omni_parents(resolution):
             for name, exposed in self._exposed_fields(parent).items():
                 inherited.setdefault(name, exposed)
+        supplied_later = self._loop_fields(resolution.view_name) - self._copied_fields(resolution.view_name)
+        if supplied_later:
+            # Judged on the view as Looker sees it, all its fields together:
+            # going through the parent would lead back here
+            full = self._full_view(resolution.view_name)
+            _, results, blocked = self._convert_view_fields(full, {}, {}, phase=0, verified=True)
+            topic_scoped = self._topic_scoped_fields(resolution.view_name)
+            types = self._field_types(full)
+            for name in supplied_later & set(results):
+                kind, result = results[name]
+                inherited[name] = ExposedField(
+                    kind=kind,
+                    looker_type=types.get(name, 'string'),
+                    origin=resolution.fields[name].origin,
+                    reason=self._unwritten_reason(name, result, blocked, topic_scoped)
+                )
         return inherited
+
+    def _unwritten_reason(self, name: str, result: ConversionResult, blocked: Dict[str, str],
+                          topic_scoped: Dict[str, Set[str]]) -> Optional[str]:
+        """Why a converted field is not in the Omni view file; None when it is"""
+        if name in topic_scoped:
+            return self._topic_scoped_reason(topic_scoped[name])
+        if name in blocked:
+            return blocked[name]
+        if not result.omni_field:
+            return '; '.join(result.warnings) or 'not convertible'
+        return None
 
     def _exposed_fields(self, view_name: str) -> Dict[str, ExposedField]:
         """
@@ -940,7 +1061,7 @@ class MigrationOrchestrator:
         Each field is judged in the view that defines it, with the rules its
         own migration applies, so a field that view cannot migrate is known
         to be missing (with the reason) wherever it is referenced. Computed
-        once per view and run; a resolved chain has no cycle.
+        once per view and run; the links followed have no loop.
         """
         if view_name in self._exposed_cache:
             return self._exposed_cache[view_name]
@@ -952,20 +1073,16 @@ class MigrationOrchestrator:
         inheritance = resolution if resolution is not None and not resolution.problem else None
         inherited = self._inherited_exposure(inheritance) if inheritance else {}
         retargeted = self._retargeted_fields(view, inheritance, inherited) if inheritance else set()
-        effective = effective_view(view, inheritance, also=retargeted) if inheritance else view
+        copied = self._copied_fields(view_name) if inheritance else set()
+        effective = effective_view(view, inheritance, also=retargeted | copied) if inheritance else view
         _, results, blocked = self._convert_view_fields(effective, inherited, {}, phase=0, verified=True)
 
         types = self._field_types(effective)
-        exposed = dict(inherited)
+        not_here = self._loop_fields(view_name) if inheritance else set()
+        exposed = {name: field for name, field in inherited.items() if name not in not_here}
         topic_scoped = self._topic_scoped_fields(view_name)
         for name, (kind, result) in results.items():
-            reason = None
-            if name in topic_scoped:
-                reason = self._topic_scoped_reason(topic_scoped[name])
-            elif name in blocked:
-                reason = blocked[name]
-            elif not result.omni_field:
-                reason = '; '.join(result.warnings) or 'not convertible'
+            reason = self._unwritten_reason(name, result, blocked, topic_scoped)
             exposed[name] = ExposedField(
                 kind=kind,
                 looker_type=types.get(name, 'string'),
@@ -1047,12 +1164,24 @@ class MigrationOrchestrator:
     # Liquid, parameters and filter-only fields
     # ------------------------------------------------------------------
 
-    def _liquid_context(self, view_name: str) -> LiquidContext:
-        """Resolver of the Liquid references found in the SQL of `view_name`"""
-        return LiquidContext(
-            field=lambda ref: self._resolve_liquid_ref(view_name, ref),
-            view=lambda name: self._resolve_liquid_view(name, view_name)
-        )
+    def _liquid_context(self, view_name: str, goes_by: Optional[str] = None) -> LiquidContext:
+        """
+        Resolver of the Liquid references found in the SQL of `view_name`
+
+        `goes_by` is the alias the view has in a topic: a token that names
+        the view itself is then written with that name.
+        """
+        def field(ref: str) -> Tuple[Optional[LiquidField], Optional[str]]:
+            target, reason = self._resolve_liquid_ref(view_name, ref)
+            if goes_by and target is not None and target.local:
+                target.view, target.alias = goes_by, True
+            return target, reason
+
+        def view(name: str) -> Tuple[Optional[str], Optional[str]]:
+            found, reason = self._resolve_liquid_view(name, view_name)
+            return (goes_by if goes_by and found == view_name else found), reason
+
+        return LiquidContext(field=field, view=view)
 
     def _alias_targets(self) -> Dict[str, Set[str]]:
         """
@@ -1283,8 +1412,8 @@ class MigrationOrchestrator:
         if resolution is None or resolution.problem or field_name not in resolution.fields:
             return view_name
         inherited = resolution.fields[field_name]
-        # Parents that disagree: the view writes the definition Looker uses itself
-        return view_name if inherited.conflict else inherited.origin
+        # Parents that disagree, or a link left out of a loop: the view writes the field itself
+        return view_name if inherited.conflict or field_name in self._copied_fields(view_name) else inherited.origin
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1362,9 +1491,10 @@ class MigrationOrchestrator:
         keeps the Looker meaning.
         """
         own = own_fields(declared_view)
+        through_loop = self._loop_fields(declared_view.view_name)
         names: Set[str] = set()
         for name, field_data in resolution.fields.items():
-            if name in own or field_data.conflict or field_data.kind in FILTER_KINDS:
+            if name in own or field_data.conflict or field_data.kind in FILTER_KINDS or name in through_loop:
                 continue
             exposed = inherited.get(name)
             if exposed is None or exposed.reason is not None:
@@ -1807,12 +1937,15 @@ class MigrationOrchestrator:
         issues: List[str]
     ):
         """Report a resolved `extends:` chain and what it brings that is not carried"""
-        parents = ', '.join(resolution.parents)
+        parents = self._omni_parents(resolution)
+        through_loop = self._loop_fields(looker_view.view_name)
         origins: Dict[str, List[str]] = {}
         for name, inherited in sorted(resolution.fields.items()):
-            origins.setdefault(inherited.origin, []).append(name)
+            if name not in through_loop:
+                origins.setdefault(inherited.origin, []).append(name)
         details = [
-            f"`extends: [{parents}]` written to the view (same order as Looker).",
+            f"`extends: [{', '.join(parents)}]` written to the view (same order as Looker)." if parents
+            else "`extends:` not written: every parent is part of a loop (see Circular extends).",
             f"Views in the chain: {', '.join(resolution.ancestors)}.",
             "Inherited fields are defined in the parent views and are not copied here: "
             + ('; '.join(f"from `{origin}`: {', '.join(names)}" for origin, names in origins.items()) or '(none)')
@@ -1825,6 +1958,28 @@ class MigrationOrchestrator:
             action_required=f"Migrate the views in the chain too ({', '.join(resolution.ancestors)}): `extends:` "
                             f"needs a view of each name in the Omni model."
         )
+        left_out = self._loop_parents().get(looker_view.view_name, [])
+        if left_out or through_loop:
+            copied = self._copied_fields(looker_view.view_name)
+            names = ', '.join(sorted(through_loop)) or '(none)'
+            lines = []
+            if left_out:
+                lines.append(
+                    f"The link to {', '.join(f'`{name}`' for name in left_out)} is not written: that view extends "
+                    f"this one, and Omni reports a circular view extension. Looker accepts the loop."
+                )
+            if copied:
+                lines.append(f"The fields that come through the loop were written into this view, tagged "
+                             f"`{RESOLVED_FROM_EXTENDS_TAG}`: {names}.")
+            elif through_loop:
+                lines.append(f"This view is a template, so the fields that come through the loop are not copied "
+                             f"here. The view that extends it supplies them: {names}.")
+            report_builder.add_advanced_feature(
+                feature="Circular extends",
+                status="CONVERTED, REVIEW",
+                details='\n'.join(lines),
+                action_required="Compare the field list of the main view with Looker."
+            )
 
         refinements = self._load_views()[1]
         for ancestor in resolution.ancestors:
@@ -2069,8 +2224,13 @@ class MigrationOrchestrator:
                     topic_view_blocks.setdefault(name, {})['label'] = label
                     carried.append(f"view_label of `{name}` → `label: {label}` in the topic's `views:` block")
             topic_fields, topic_field_lines = self._topic_scoped_for_topic(topic_views, phase, verified, manual)
-            for name, sections in topic_fields.items():
-                topic_view_blocks.setdefault(name, {}).update(sections)
+            extending = {name for name, block in topic_view_blocks.items() if 'extends' in block}
+            alias_fields, alias_field_lines = self._alias_token_fields(topic_views, extending, verified, manual)
+            self._report_lost_defaults(topic_views, manual)
+            for fields_by_view in (topic_fields, alias_fields):
+                for name, sections in fields_by_view.items():
+                    for section, fields in sections.items():
+                        topic_view_blocks.setdefault(name, {}).setdefault(section, {}).update(fields)
 
             # Explore and join `fields:` restrictions → topic `fields:` selectors
             restrictions = self._field_restrictions(explore_info, topic_views, topic_fields, set(skipped))
@@ -2132,7 +2292,8 @@ class MigrationOrchestrator:
             report = self._build_explore_report(
                 explore_name, topic_name, explore_info, relationships, skipped, carried, manual,
                 relationships_file=relationships_file, topic_type=topic_type, inheritance=inheritance,
-                skipped_views=skipped, topic_field_lines=topic_field_lines, prefix=prefix,
+                skipped_views=skipped, topic_field_lines=topic_field_lines, alias_field_lines=alias_field_lines,
+                prefix=prefix,
                 has_views_block=bool(topic_view_blocks), restrictions=restrictions
             )
 
@@ -2742,7 +2903,8 @@ class MigrationOrchestrator:
                 continue
             full = self._full_view(real)
             _, results, blocked = self._convert_view_fields(
-                full, {}, {}, phase if phase is not None else 0, verified, view_resolver=topic_views.get
+                full, {}, {}, phase if phase is not None else 0, verified, view_resolver=topic_views.get,
+                goes_by=topic_name if topic_name != real else None
             )
             grants = {prefixed.split(':', 1)[-1]: list(names)
                       for prefixed, names in (full.field_access_grants or {}).items()}
@@ -2793,6 +2955,112 @@ class MigrationOrchestrator:
                 "human:\n" + '\n'.join(not_written)
             ))
         return blocks, lines
+
+    def _alias_token_fields(
+        self,
+        topic_views: Dict[str, str],
+        declared: Set[str],
+        verified: bool,
+        manual: List[Tuple[str, str]]
+    ) -> Tuple[Dict[str, Dict[str, Dict[str, Dict]]], List[str]]:
+        """
+        Fields to write again in the topic because the topic knows their
+        view by an alias and their SQL reads the view's own parameter or filter
+
+        `{{ filters.stores.level.value }}` in the view file is filled in from
+        `stores`. In a topic that declares `shop: { extends: [stores] }` the
+        user picks a value on `shop`, so the token stays empty and the field
+        returns its ELSE branch or nothing. The same field written under
+        `shop` with the token `filters.shop.level.value` is filled in, and so
+        is every field built on it. Tokens in the `sql:` of a query view
+        follow the alias on their own, except for the default value
+        (`_report_lost_defaults`).
+
+        `declared` holds the aliases the topic declares with `extends:`. One
+        that is not declared cannot hold a field, and is a manual item.
+
+        Returns:
+            ({alias: {'dimensions' | 'measures': {field: yaml dict}}}, report lines)
+        """
+        blocks: Dict[str, Dict[str, Dict[str, Dict]]] = {}
+        lines: List[str] = []
+        not_bound: List[str] = []
+        for alias, real in topic_views.items():
+            full = self._full_view(real) if alias != real else None
+            if full is None or not any(has_liquid(data.get('sql')) for fields in self._field_kinds(full).values()
+                                       for data in fields.values()):
+                continue
+            in_view_file = {name for name, exposed in self._exposed_fields(real).items() if exposed.reason is None}
+            _, results, _ = self._convert_view_fields(full, {}, {}, 0, verified, view_resolver=topic_views.get,
+                                                      goes_by=alias)
+            grants = {prefixed.split(':', 1)[-1]: list(needed)
+                      for prefixed, needed in (full.field_access_grants or {}).items()}
+            names = []
+            for name, (kind, result) in results.items():
+                if name not in in_view_file or not result.omni_field or not result.liquid:
+                    continue
+                if not (any(target.local for target in result.liquid.fields)
+                        or f"{{{{ {alias}.in_query }}}}" in result.omni_field.sql):
+                    continue
+                names.append(name)
+                if alias not in declared:
+                    continue
+                data = (measure_to_yaml_dict if kind == 'measure' else dimension_to_yaml_dict)(result.omni_field)
+                # A measure whose sql is replaced loses its aggregate_type and filters: they go together
+                section = 'measures' if kind == 'measure' else 'dimensions'
+                data = {key: value for key, value in data.items() if key not in _INHERITED_PRESENTATION}
+                if name in grants:  # written again and not left to inheritance: a restriction must not get lost
+                    data['required_access_grants'] = grants[name]
+                blocks.setdefault(alias, {}).setdefault(section, {})[name] = data
+            if names and alias in declared:
+                lines.append(f"- `{alias}` (view `{real}`): {', '.join(f'`{name}`' for name in names)}")
+            elif names:
+                not_bound.append(f"- `{alias}` (view `{real}`): {', '.join(names)}")
+        if not_bound:
+            manual.append((
+                "Parameters that do not reach an alias",
+                "These fields read a parameter or filter of their own view. This topic knows the view by an alias "
+                "it does not declare with `extends:`, so a value picked on the alias does not reach them:\n"
+                + '\n'.join(not_bound)
+            ))
+        return blocks, lines
+
+    def _report_lost_defaults(self, topic_views: Dict[str, str], manual: List[Tuple[str, str]]) -> None:
+        """
+        Manual item for derived tables that read, through an alias, a
+        parameter or filter with a default value
+
+        Omni fills the token in the `sql:` of a query view when a value is
+        picked on the alias, and leaves it empty when none is: the default
+        value only arrives under the view's real name. Neither repeating the
+        filter under the alias nor a topic default changes that.
+        """
+        items: List[str] = []
+        for name, real in topic_views.items():
+            full = self._full_view(real)
+            sql = (full.derived_table or {}).get('sql') if full is not None else None
+            if not isinstance(sql, str) or not has_liquid(sql):
+                continue
+            translation = translate_liquid(sql, self._liquid_context(real, name if name != real else None))
+            lost: Dict[str, str] = {}
+            for target in translation.fields if translation.sql is not None else []:
+                owner = self._full_view(topic_views[target.view]) if target.view in topic_views else None
+                if not target.alias or owner is None or target.kind not in ('parameter', 'filter'):
+                    continue
+                default = (owner.parameters.get(target.name) or owner.filters.get(target.name) or {}).get('default_value')
+                if default not in (None, ''):
+                    lost[target.token] = str(default)
+            if lost:
+                items.append(f"- `{name}` (view `{real}`): "
+                             + ', '.join(f"`{token}` (default `{default}`)" for token, default in lost.items()))
+        if items:
+            manual.append((
+                "Default values that do not reach a derived table",
+                "The SQL of these derived tables reads a parameter or filter through an alias. Omni fills in a value "
+                "the user picks, and not the default value: a query with nothing picked runs as if the filter had "
+                "no value. Set the value on every dashboard and saved query that uses the topic:\n"
+                + '\n'.join(items)
+            ))
 
     def _topic_field_outcome(
         self,
@@ -2909,6 +3177,7 @@ class MigrationOrchestrator:
         inheritance: Optional[ExtendsResolution] = None,
         skipped_views: Optional[List[str]] = None,
         topic_field_lines: Optional[List[str]] = None,
+        alias_field_lines: Optional[List[str]] = None,
         prefix: Optional[str] = None,
         has_views_block: bool = False,
         restrictions: Optional[FieldRestrictions] = None
@@ -2955,6 +3224,17 @@ class MigrationOrchestrator:
                 "visible unless Looker hides it.",
                 "",
             ] + topic_field_lines + [""]
+        if alias_field_lines:
+            lines += [
+                "## Fields rewritten for an alias",
+                "",
+                "Fields whose SQL reads a parameter or filter of their own view, in a view this explore joins under "
+                "an alias. Omni fills a token from the name the view has in the topic, so the SQL is written again "
+                "in the topic's `views:` block with the alias in the token. Label, description, visibility and "
+                "tags come from the view file. Explore mode does not read the scope CSV: remove a field from the "
+                "block when the view file does not have it.",
+                "",
+            ] + alias_field_lines + [""]
 
         lines += self._field_restriction_lines(explore_info, restrictions)
 
@@ -3249,9 +3529,10 @@ class MigrationOrchestrator:
                     sql = translation.sql
                     if translations is not None:
                         translations.append(translation)
+                    issues.extend(f"derived table: {MANUAL}: {item}" for item in translation.warnings)
                     templated = " Liquid was translated to Omni Mustache (see Liquid translated)."
                 # After the Liquid: a SQL comment removed with its Liquid takes its references with it
-                sql, substitutions = self._substitute_table_references(sql, looker_view.view_name)
+                sql, substitutions, nested = self._substitute_table_references(sql, looker_view.view_name)
                 if substitutions:
                     report_builder.add_advanced_feature(
                         feature="Table References Substituted",
@@ -3261,12 +3542,13 @@ class MigrationOrchestrator:
                         action_required="Check each table name. If the referenced view changes its table later, "
                                         "this SQL does not follow."
                     )
-                if re.search(r'\$\{[^}]+\}', sql):
+                if set(re.findall(r'\$\{([^}]+)\}', sql)) - set(nested):
                     raise ValueError(
                         f"{MANUAL}: the derived table SQL contains ${{...}} references that are not "
-                        f"`${{view.SQL_TABLE_NAME}}` references to a plain table; migrate this view manually"
+                        f"`${{view.SQL_TABLE_NAME}}` references to a table; migrate this view manually"
                     )
-                schema = self._extract_schema_from_sql(sql)
+                nested_schema = self._report_nested_tables(nested, report_builder, issues)
+                schema = self._extract_schema_from_sql(sql) or nested_schema or self.default_schema
                 report_builder.add_advanced_feature(
                     feature="SQL Derived Table",
                     status="CONVERTED",
@@ -3314,6 +3596,8 @@ class MigrationOrchestrator:
         if len(definitions) > 1:
             return None, None, f"view `{view_name}` is defined more than once under --looker-repo"
         view = definitions[0]
+        if view_name == current_view:
+            return None, None, f"view `{view_name}` reads its own derived table"
         if view.refinement_files:
             return None, None, (f"view `{view_name}` has refinements (`view: +{view_name}`) that are not applied, "
                                 f"so its table is not certain")
@@ -3326,9 +3610,8 @@ class MigrationOrchestrator:
             if resolution.source is not None:
                 table, derived = resolution.source.sql_table_name, resolution.source.derived_table
                 origin = resolution.source.origin
-        if derived or view_name == current_view:
-            return None, None, (f"view `{view_name}` is itself a derived table"
-                                + (f" (inherited from `{origin}`)" if origin else ""))
+        if derived:
+            return None, None, f"view `{view_name}` is a derived table with no query view of its own in Omni"
         if not table or not str(table).strip():
             return None, None, (f"view `{view_name}` has no `sql_table_name` (Looker would use the view name as "
                                 f"the table; that is not assumed here)")
@@ -3337,24 +3620,47 @@ class MigrationOrchestrator:
             return None, None, f"the table name of view `{view_name}` is templated (`{table}`)"
         return table, origin, ''
 
-    def _substitute_table_references(self, sql: str, current_view: str) -> Tuple[str, List[str]]:
+    def _is_query_view(self, view_name: str) -> bool:
         """
-        Replace each `${view.SQL_TABLE_NAME}` that points at a plain table
-        with that table name, verbatim
+        True when the view is one derived table (its own, or inherited) that
+        becomes an Omni query view. A template is not: Omni cannot query it.
+        """
+        definitions = self._load_views()[0].get(view_name, [])
+        if len(definitions) != 1 or self._view_template_decision(definitions[0])[0]:
+            return False
+        view = definitions[0]
+        if view.derived_table or view.sql_table_name:
+            return bool(view.derived_table)
+        resolution = self._view_resolution(view_name)
+        return bool(resolution is not None and resolution.source is not None and resolution.source.derived_table)
+
+    def _substitute_table_references(self, sql: str, current_view: str) -> Tuple[str, List[str], List[str]]:
+        """
+        Replace each `${view.SQL_TABLE_NAME}`
+
+        A view on a plain table gives that table name, verbatim. A view that
+        is itself a derived table gives `${view}`: Omni puts the SQL of that
+        query view in a CTE of the same name, as Looker does.
 
         Returns:
-            (sql, ["`${view.SQL_TABLE_NAME}` → `table`"]) for the report
+            (sql, ["`${view.SQL_TABLE_NAME}` → `table`"] for the report,
+            names of the derived tables referred to as `${view}`)
 
         Raises:
-            ValueError: a reference points at a derived table, a view that
-                is not found, or a templated table name
+            ValueError: a reference points at a view that is not found, has a
+                templated table name or cannot be queried in Omni
         """
         substitutions: List[str] = []
+        nested: List[str] = []
         problems: List[str] = []
 
         def substitute(match):
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
+            if name != current_view and self._is_query_view(name):
+                if name not in nested:
+                    nested.append(name)
+                return f"${{{name}}}"
             table, origin, reason = self._plain_table_of(name, current_view)
             if table is None:
                 problems.append(f"`{reference}`: {reason}")
@@ -3371,19 +3677,74 @@ class MigrationOrchestrator:
                 f"{MANUAL}: the derived table SQL references a table through SQL_TABLE_NAME that cannot be "
                 f"substituted: " + '; '.join(dict.fromkeys(problems)) + ". Migrate this view manually"
             )
-        return out, substitutions
+        return out, substitutions, nested
+
+    def _report_nested_tables(self, nested: List[str], report_builder: ConversionReportBuilder,
+                              issues: List[str]) -> Optional[str]:
+        """
+        Report the derived tables a derived table reads, and the ones that
+        do not convert on their own. Returns the schema of the first one
+        that does.
+        """
+        if not nested:
+            return None
+        schema: Optional[str] = None
+        by_hand: List[str] = []
+        for name in nested:
+            found, problem = self._nested_source(name)
+            schema = schema or found
+            if problem:
+                by_hand.append(f"`{name}` ({problem})")
+        report_builder.add_advanced_feature(
+            feature="Derived Tables Read By This One",
+            status="CONVERTED",
+            details="`${view.SQL_TABLE_NAME}` references to derived tables were written as `${view}`, which Omni "
+                    "compiles to a CTE named after the view: " + ', '.join(f"`${{{name}}}`" for name in nested),
+            action_required=f"Migrate these views too ({', '.join(nested)}). Omni reports \"No such view\" until "
+                            f"they are in the model."
+        )
+        if by_hand:
+            issues.append(f"{MANUAL}: the SQL reads derived tables that are not converted automatically. Write them "
+                          f"by hand under the same names: " + '; '.join(by_hand))
+            report_builder.add_advanced_feature(
+                feature="Derived Tables To Write By Hand",
+                status=MANUAL,
+                details="This view reads them and they do not convert: " + '; '.join(by_hand),
+                action_required="Write each one by hand under the same name. The reference in this view is already "
+                                "right."
+            )
+        return schema
+
+    def _nested_source(self, view_name: str) -> Tuple[Optional[str], Optional[str]]:
+        """(schema, None) when the source of a derived table converts, else (None, reason)"""
+        if view_name in self._source_stack:
+            return None, "it reads itself through another derived table"
+        resolution = self._view_resolution(view_name)
+        source = resolution.source if resolution is not None and not resolution.problem else None
+        self._source_stack.append(view_name)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                schema, _ = self._determine_view_source(
+                    self._cached_view(view_name), ConversionReportBuilder(view_name, view_name, 0), [],
+                    inherited_source=source
+                )
+            return schema, None
+        except ValueError as e:
+            return None, str(e).replace(f"{MANUAL}: ", '').replace(". Migrate this view manually", '')
+        finally:
+            self._source_stack.pop()
 
     def _clean_sql_for_omni(self, sql: str) -> str:
         """Remove `${TABLE}.` prefixes from derived table SQL"""
         return re.sub(r'\$\{TABLE\}\.', '', sql)
 
-    def _extract_schema_from_sql(self, sql: str) -> str:
-        """Schema of the first schema-qualified table in the SQL, else the default"""
+    def _extract_schema_from_sql(self, sql: str) -> Optional[str]:
+        """Schema of the first schema-qualified table in the SQL, None when it names none"""
         match = re.search(r'FROM\s+[`"\[]?([\w\-]+)[`"\]]?\.[`"\[]?([\w\-]+)[`"\]]?(?:\.[`"\[]?([\w\-]+))?', sql, re.IGNORECASE)
         if match:
             # project.dataset.table -> dataset; schema.table -> schema
             return match.group(2) if match.group(3) else match.group(1)
-        return self.default_schema
+        return None
 
     def _convert_explore_source_to_query(
         self,

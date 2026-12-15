@@ -38,7 +38,7 @@ Exactly one is required.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--config PATH` | none | YAML with `default_schema`, `curated_folder`, `canonical_mappings`. See `config/migration_config.example.yaml`. A missing or malformed file is an error. |
+| `--config PATH` | none | YAML with `default_schema`, `curated_folder`, `canonical_mappings`, `average_cast_type`. See `config/migration_config.example.yaml`. A missing or malformed file is an error. |
 | `--default-schema NAME` | `analytics` | Used when the schema cannot be read from `sql_table_name` (or derived-table SQL). Overrides `--config`. |
 | `--curated-folder NAME` | `curated` | Written as `folder: <schema>/<curated_folder>`, where `<schema>` is the resolved schema. Overrides `--config`. |
 
@@ -70,7 +70,7 @@ So re-running a view for a later phase keeps the earlier phase's fields visible.
 | Code | Meaning |
 |------|---------|
 | `0` | Success. Manual items may still be listed (`COMPLETED WITH N ITEM(S) NEEDING MANUAL ACTION`). |
-| `1` | Input or runtime error: repo, CSV, view or explore not found; no CSV rows in scope; duplicate view/explore/grant names; unparseable `sql_table_name`; unsupported native derived table; untranslatable Liquid or `${...}` references (other than `${view.SQL_TABLE_NAME}` of a plain table) in SQL derived-table SQL; unreadable existing view; existing `catalog` the LookML does not name; rename conflict (a `from_looker__<field>` tag whose target name is now also a LookML field, or the same tag on two fields); more than one `--omni-source-repo` match; invalid merged view; missing or malformed `--config`; missing `--omni-source-repo` path. These are detected before any file of the failing view or explore is written. Exceptions: an I/O error while writing (each file is replaced atomically, but files already written by the run stay), and a failing `--explore-analysis`, which runs after the view files are written. |
+| `1` | Input or runtime error: repo, CSV, view or explore not found; no CSV rows in scope; duplicate view/explore/grant names; unparseable `sql_table_name`; unsupported native derived table; untranslatable Liquid or `${...}` references (other than `${view.SQL_TABLE_NAME}` of a plain table or a derived table) in SQL derived-table SQL; unreadable existing view; existing `catalog` the LookML does not name; rename conflict (a `from_looker__<field>` tag whose target name is now also a LookML field, or the same tag on two fields); more than one `--omni-source-repo` match; invalid merged view; missing or malformed `--config`; missing `--omni-source-repo` path. These are detected before any file of the failing view or explore is written. Exceptions: an I/O error while writing (each file is replaced atomically, but files already written by the run stay), and a failing `--explore-analysis`, which runs after the view files are written. |
 | `2` | Invalid arguments: no mode or two modes, `--view` without `--phase`/`--owner`, `--explore-analysis` without `--view`, `--relationships-file` or `--template` without `--explore`, unknown flags. |
 
 ## Examples

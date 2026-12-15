@@ -70,7 +70,7 @@ String literals, quoted identifiers and comments are never rewritten.
 
 | Looker `type` | Omni |
 |---------------|------|
-| count, count_distinct, sum, average, min, max, median | `aggregate_type` of the same name |
+| count, count_distinct, sum, average, min, max, median | `aggregate_type` of the same name (an average can be cast, see `average_cast_type` in `lib/config.py`) |
 | list | `aggregate_type: list` on `${list_field}` |
 | percentile | `aggregate_type: percentile` + `percentile: N` |
 | number, string, yesno, date | Calculated measure: `sql` kept, no `aggregate_type` |
@@ -562,11 +562,14 @@ class RuleApplier:
         type_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
         liquid_context: Optional[LiquidContext] = None,
         time_groups: Optional[TimeGroups] = None,
-        view_fields: Optional[Callable[[str], Optional[Tuple[Set[str], TimeGroups]]]] = None
+        view_fields: Optional[Callable[[str], Optional[Tuple[Set[str], TimeGroups]]]] = None,
+        average_cast_type: Optional[str] = None
     ):
         self.phase = phase
         self.verified = verified
         self.view_name = view_name
+        # SQL type every `average` measure is cast to (None: no cast), see lib/config.py
+        self.average_cast_type = average_cast_type
         # {warehouse column: field name} for fields whose sql is exactly that
         # column. Only these let `${TABLE}.column` become `${field}`.
         self.column_fields: Dict[str, str] = dict(column_fields or {})
@@ -879,6 +882,7 @@ class RuleApplier:
             warnings.append(f"{MANUAL}: {translation.reason}")
             return None, translation
         changes.extend(f"Liquid translated: {item}" for item in translation.translated)
+        warnings.extend(f"{MANUAL}: {item}" for item in translation.warnings)
         return translation.sql, translation
 
     def _liquid_references(
@@ -1048,7 +1052,7 @@ class RuleApplier:
             return self._failed(changes, warnings, dropped=dropped)
         changes.extend(sql_changes)
         warnings.extend(sql_warnings)
-        if sql_warnings:
+        if sql_warnings or (liquid and liquid.warnings):
             risk_level = "MEDIUM"
 
         dependencies = self.extract_dependencies(sql_clean) - {field_name}
@@ -1172,7 +1176,7 @@ class RuleApplier:
                 return self._failed(changes, warnings, dropped=dropped)
             changes.extend(sql_changes)
             warnings.extend(sql_warnings)
-            if sql_warnings:
+            if sql_warnings or (liquid and liquid.warnings):
                 risk_level = "MEDIUM"
         else:
             sql_clean = ''
@@ -1203,6 +1207,9 @@ class RuleApplier:
             'description': description,
             'tags': metadata.get('tags', [])
         }
+        if looker_type == 'average' and self.average_cast_type:
+            sql_clean = f"CAST({sql_clean} AS {self.average_cast_type})"
+            changes.append(f"Average cast to {self.average_cast_type}, so that whole numbers keep their decimals")
         if sql_clean:
             measure_kwargs['sql'] = sql_clean
 
@@ -1332,7 +1339,7 @@ class RuleApplier:
             warnings.append(f"{MANUAL}: {e}")
             return self._failed(changes, warnings, dropped=dropped)
         warnings.extend(sql_warnings)
-        if sql_warnings:
+        if sql_warnings or (liquid and liquid.warnings):
             risk_level = "MEDIUM"
 
         is_standard_sql = sql_clean in (field_name, f'${{{field_name}}}')

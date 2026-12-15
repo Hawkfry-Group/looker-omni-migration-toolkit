@@ -1,0 +1,174 @@
+"""
+Picker Case - Liquid `{% if %}` on a parameter to a SQL CASE
+
+Looker's `{% if %}` adds or removes SQL text. Omni's templating cannot do
+that, so most conditionals need a person. One form has an exact SQL
+equivalent: every branch compares a parameter with a fixed value, and every
+branch holds one complete expression that stands where a value stands.
+
+```
+{% if region_level._parameter_value == 'country' %} ${country}
+{% elsif region_level._parameter_value == 'city' %} ${city}
+{% endif %}
+```
+
+becomes
+
+```
+CASE
+  WHEN {{ filters.stores.region_level.value }} = 'country' THEN ${country}
+  WHEN {{ filters.stores.region_level.value }} = 'city' THEN ${city}
+END
+```
+
+This module answers whether a block has that form. It looks at the SQL
+around the block (`position_problem`) and at each branch (`branch_problem`),
+and gives the reason when it does not. `liquid_translator` writes the CASE.
+
+## What is refused
+
+- A branch that is a piece of SQL and not a value: a clause, a list, an
+  alias, `DISTINCT x`, `AND x = 1`, a column position of GROUP BY.
+- A block that stands for a condition (after WHERE, ON, AND, WHEN...), a
+  table, a function name or a date part. A CASE is valid SQL after WHERE, but
+  the warehouse can no longer use the condition to skip partitions.
+"""
+
+import re
+from typing import List, NamedTuple, Optional
+
+
+class Token(NamedTuple):
+    kind: str  # word, ref, string, quoted, number, liquid, comment or op
+    text: str
+    start: int
+    end: int
+
+    @property
+    def word(self) -> str:
+        return self.text.upper() if self.kind == 'word' else ''
+
+
+_TOKEN_RE = re.compile(
+    r"(?P<liquid>\{%.*?%\}|\{\{.*?\}\})"
+    r"|(?P<ref>\$\{[^}]*\})"
+    r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
+    r"|(?P<string>'(?:[^'\\]|''|\\.)*')"
+    r"|(?P<quoted>\"[^\"]*\"|`[^`]*`)"
+    r"|(?P<number>\d+(?:\.\d+)?)"
+    r"|(?P<word>[A-Za-z_][\w$]*)"
+    r"|(?P<op>::|<=|>=|<>|!=|\|\||\S)",
+    re.DOTALL
+)
+
+_OPERATORS = {'=', '<', '>', '<=', '>=', '<>', '!=', '+', '-', '*', '/', '%', '||'}
+# Words a value can follow
+_BEFORE_VALUE = {'SELECT', 'DISTINCT', 'BY', 'THEN', 'ELSE', 'CASE', 'LIKE', 'ILIKE', 'BETWEEN'}
+_BEFORE_CONDITION = {'WHERE', 'ON', 'AND', 'OR', 'NOT', 'HAVING', 'WHEN', 'QUALIFY'}
+# What cannot follow a value (a word not listed is an alias or the next clause)
+_NOT_AFTER_VALUE = {'OVER', 'FILTER', 'WITHIN', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'ON', 'USING', 'SET'}
+# Words that make a branch more, or less, than one expression
+_NOT_IN_VALUE = {'SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'PARTITION', 'BY', 'HAVING', 'QUALIFY', 'LIMIT', 'OFFSET',
+                 'UNION', 'EXCEPT', 'INTERSECT', 'JOIN', 'INNER', 'CROSS', 'ON', 'USING', 'WITH', 'AS', 'ASC', 'DESC',
+                 'NULLS', 'DISTINCT', 'WHEN', 'THEN', 'ELSE', 'END', 'SET', 'VALUES'}
+_BINARY_WORDS = {'AND', 'OR', 'IN', 'IS', 'LIKE', 'ILIKE', 'BETWEEN'}
+_DATE_FUNCTIONS = {'DATE_TRUNC', 'DATETIME_TRUNC', 'TIMESTAMP_TRUNC', 'TRUNC', 'DATE_PART', 'EXTRACT', 'DATEADD', 'DATEDIFF',
+                   'DATE_ADD', 'DATE_SUB', 'DATE_DIFF', 'DATETIME_DIFF', 'TIMESTAMP_DIFF', 'TIMESTAMPADD', 'TIMESTAMPDIFF',
+                   'LAST_DAY'}
+_DATE_PARTS = {'MILLENNIUM', 'CENTURY', 'DECADE', 'YEAR', 'ISOYEAR', 'QUARTER', 'MONTH', 'WEEK', 'ISOWEEK', 'DAY', 'DOW',
+               'DOY', 'DAYOFWEEK', 'DAYOFYEAR', 'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', 'MICROSECOND', 'EPOCH'}
+_SIMPLE_VALUE_RE = re.compile(r"\$\{[^}]*\}(?:\.\w+)?|\w+(?:\.\w+)*|'[^'\\]*'")
+
+
+def tokenize(sql: str) -> List[Token]:
+    return [Token(match.lastgroup, match.group(0), match.start(), match.end()) for match in _TOKEN_RE.finditer(sql)]
+
+
+def is_simple_value(text: str) -> bool:
+    """True when the expression needs no parentheses inside a CASE branch"""
+    return bool(_SIMPLE_VALUE_RE.fullmatch(text.strip()))
+
+
+def branch_problem(text: str) -> Optional[str]:
+    """Why a branch is not one complete SQL expression; None when it is"""
+    tokens = tokenize(text)
+    if not tokens:
+        return "a branch is empty"
+    if any(token.kind == 'comment' for token in tokens):
+        return "a branch holds a SQL comment"
+    depth = cases = 0
+    for index, token in enumerate(tokens):
+        if token.text in ('(', '['):
+            depth += 1
+        elif token.text in (')', ']'):
+            depth -= 1
+            if depth < 0:
+                return "a branch closes a parenthesis it does not open"
+        elif depth:
+            continue
+        elif token.word == 'CASE':
+            cases += 1
+        elif token.word == 'END' and cases:
+            cases -= 1
+        elif cases:
+            continue
+        elif token.text in (',', ';'):
+            return f"a branch holds `{token.text}`, so it is more than one value"
+        elif token.word in _NOT_IN_VALUE:
+            return f"a branch holds `{token.text}`, so it is a piece of SQL and not a value"
+    if depth or cases:
+        return "a branch leaves a parenthesis or a CASE open"
+    first, last = tokens[0], tokens[-1]
+    if first.word in _BINARY_WORDS or first.text in _OPERATORS - {'+', '-'} or first.text in ('.', '::'):
+        return f"a branch starts with `{first.text}`, so it is a piece of SQL and not a value"
+    if last.word in _BINARY_WORDS | {'NOT'} or last.text in _OPERATORS or last.text in ('.', '::'):
+        return f"a branch ends with `{last.text}`, so it is a piece of SQL and not a value"
+    return None
+
+
+def position_problem(sql: str, start: int, end: int, branches: List[str]) -> Optional[str]:
+    """
+    Why the block `sql[start:end]` does not stand where a value stands; None
+    when it does
+
+    `branches` holds the SQL of each branch: a number is a value after
+    SELECT, and a column position after GROUP BY.
+    """
+    tokens = [token for token in tokenize(sql) if token.kind != 'comment']
+    before = [token for token in tokens if token.end <= start]
+    after = next((token for token in tokens if token.start >= end), None)
+
+    previous = before[-1] if before else None
+    if previous is not None:
+        if previous.word in _BEFORE_CONDITION:
+            return (f"it stands for a condition (after `{previous.text}`). A CASE there would stop the warehouse from "
+                    f"using the condition to skip data")
+        if previous.word not in _BEFORE_VALUE and previous.text not in _OPERATORS | {'(', ','}:
+            return f"it does not stand where a value stands (after `{previous.text}`)"
+    if after is not None:
+        if (after.kind in ('liquid', 'string', 'number', 'ref', 'quoted') or after.text in ('(', '.', '[')
+                or after.word in _NOT_AFTER_VALUE or (after.kind == 'word' and after.start == end)):
+            return f"it does not stand where a value stands (before `{after.text}`)"
+
+    # The clause or the function call the block sits in
+    depth = 0
+    for index in range(len(before) - 1, -1, -1):
+        token = before[index]
+        if token.text == ')':
+            depth += 1
+        elif token.text == '(' and depth:
+            depth -= 1
+        elif token.text == '(':
+            caller = before[index - 1] if index else None
+            parts = {branch.strip().strip("'").upper() for branch in branches}
+            if caller is not None and caller.word in _DATE_FUNCTIONS and parts & _DATE_PARTS:
+                return f"it picks the date part of `{caller.text}`, which has to be fixed in the SQL"
+            break
+        elif not depth and token.word in ('SELECT', 'FROM', 'WHERE', 'HAVING'):
+            break
+        elif not depth and token.word == 'BY':
+            clause = before[index - 1].word if index else ''
+            if clause in ('GROUP', 'ORDER') and any(branch.strip().isdigit() for branch in branches):
+                return f"it picks a column position of {clause} BY, and a CASE would be read as a constant"
+            break
+    return None

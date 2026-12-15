@@ -28,3 +28,17 @@ curated_folder: curated
 # canonical_mappings:
 #   sku: product
 canonical_mappings: {}
+
+# SQL type that `type: average` measures are cast to before they are averaged.
+# Useful where an integer divided by an integer is an integer (seen on
+# Redshift). When a join can repeat rows, Looker casts before it divides the
+# sum by the count and Omni does not, so the average of a whole-number column
+# loses its decimals without an error.
+#
+# Side effect: with no such join, Looker on Redshift shows a whole number for
+# these averages, and Omni with this setting shows the decimals.
+#
+# Example for Redshift:
+#
+# average_cast_type: DOUBLE PRECISION
+average_cast_type:

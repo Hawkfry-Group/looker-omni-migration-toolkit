@@ -80,7 +80,7 @@ A `sql_table_name` with Liquid, `${other_view.SQL_TABLE_NAME}`, more than three 
 
 ### SQL_TABLE_NAME cannot be substituted
 
-In derived table SQL, `${view.SQL_TABLE_NAME}` is replaced only when `view` has a literal `sql_table_name`. The error names the case that blocked it: the view is itself a derived table, was not found under `--looker-repo`, is defined more than once, has a templated table name, has no `sql_table_name`, or has refinements. Write the table (or the inlined SQL) into the derived table by hand.
+In derived table SQL, `${view.SQL_TABLE_NAME}` is replaced when `view` has a literal `sql_table_name` (by the table name) or is itself a derived table (by `${view}`). The error names the case that blocked it: the view is a template, reads itself, was not found under `--looker-repo`, is defined more than once, has a templated table name, has no `sql_table_name`, or has refinements. Write the table (or the inlined SQL) into the derived table by hand.
 
 ### Native derived table not supported
 
@@ -114,12 +114,13 @@ The console ends with `⚠️ COMPLETED WITH N ITEM(S) NEEDING MANUAL ACTION` an
 | `Custom value_format '...' not migrated; set an Omni format manually` | Pick an Omni format |
 | `No primary key dimension in the final view` | Add the key to the CSV and re-run, or set `primary_key: true` |
 | `View is refined in ...; refinements are not applied` | Apply the refinement by hand |
-| `View extends ...; inherited fields are not included (...)` | A parent view is missing, defined twice, or the chain is circular (the reason is in brackets). Point `--looker-repo` at the whole project, or copy the fields |
+| `View extends ...; inherited fields are not included (...)` | A parent view is missing, defined twice, or supplies a field of another kind under the same name (the reason is in brackets). Point `--looker-repo` at the whole project, or copy the fields |
 | `CSV fields inherited through extends are not written in ...` | The rows name fields a parent view defines. List them in the CSV under that parent and migrate it |
 | `...: depends on inherited field x (from view p), which is not migrated` | The parent view cannot convert `x`. Fix it there first |
 | `No CSV rows for template view ...` | The template was migrated with every field hidden. Add its fields to the CSV under the template's name |
-| `...: MANUAL ACTION REQUIRED: sql uses Liquid that is not converted automatically: ...` | The constructs named have no exact Omni equivalent (`{% if %}`, a tag inside a longer quoted string, an unresolved reference, ...). Rewrite that SQL by hand with Omni Mustache |
+| `...: MANUAL ACTION REQUIRED: sql uses Liquid that is not converted automatically: ...` | The constructs named have no exact Omni equivalent (an `{% if %}` that adds or removes SQL, a tag inside a longer quoted string, an unresolved reference, ...). Rewrite that SQL by hand with Omni Mustache |
 | `the derived table sql uses Liquid that is not converted automatically: ...` (exit 1) | Same, for a derived table: the view is not written. Migrate it by hand |
+| `...: the branches of the CASE have different types in the LookML ...` | The field is written, and a warehouse that needs one type refuses it. Cast the branches named to the type of the others, for example `CAST(${created[date]} AS VARCHAR)` |
 | `User attributes used in translated SQL; create them in Omni: ...` | Create each user attribute in Omni under the same name |
 | `x: \`type: column\` quotes the value as an identifier ...` | Check each allowed value of the parameter is a full column or `schema.table` name |
 | `...: the \`type: unquoted\` parameter is used both as an identifier and as a quoted string ...` | An Omni filter-only field has one type. Split the parameter in two, or rewrite the SQL by hand |
@@ -127,6 +128,8 @@ The console ends with `⚠️ COMPLETED WITH N ITEM(S) NEEDING MANUAL ACTION` an
 | `Unresolved field references` | A `${alias.field}` in a join condition or a row restriction names a field the aliased view does not have. Fix the reference in the topic |
 | `Alias references not verified` | The view behind an alias is not under `--looker-repo`, or is defined twice. Check the references by hand |
 | `Cross-view fields needing attention` | A field that references a join alias could not be converted or checked, or carries access grants. Write it in the topic's `views:` block by hand, or define the grants |
+| `Parameters that do not reach an alias` | Fields read a parameter or filter of their own view, and the topic knows the view by an alias made with `join_to_view_as`. Run without `--relationships-file`, or rename the alias, so that the topic can declare it with `extends:` |
+| `Default values that do not reach a derived table` | Through an alias, Omni fills in a picked value and not the default. Set the value on each dashboard and saved query that uses the topic |
 | `Join alias x has the name of another view` | Check that the alias means the joined view inside the topic |
 | `always_filter (NOT carried)` | The expression is outside the translated forms, or has no value. Add a `default_filters` entry with `required: true` to the topic by hand |
 | `Named date periods (verify)` | A required filter was written as `is: <period>`. Only `last month` was confirmed on a live Omni instance; check the others return the Looker date range |
@@ -154,6 +157,10 @@ References to the `date` and `raw` timeframes are rewritten (`${created[date]}`)
 ### A field that references another view is missing from the view file
 
 A field whose SQL names a join alias (`${shop.store_name}`) is listed under "Topic-scoped fields" in the view report. It is written by `--explore`, in the `views:` block of each topic that declares the alias.
+
+### An average has no decimals in Omni and has them in Looker
+
+The column holds whole numbers, the query joins another view, and the warehouse divides integers as integers (seen on Redshift). Set `average_cast_type` in the `--config` file and run the view again. See `config/migration_config.example.yaml` for the side effect.
 
 ### Two explores have the same name
 

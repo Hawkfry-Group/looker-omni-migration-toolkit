@@ -100,8 +100,9 @@ if looker_view.access_filters:
 
 `load_views` parses every view of the repository once. `resolve_view_extends`
 resolves a view's `extends:` chain against that index (chains, shared
-grandparents, cycles) and `effective_view` returns the view as Looker sees it
-after inheritance. Parameters and filter-only fields are inherited like any
+grandparents, views that extend each other) and `effective_view` returns the
+view as Looker sees it after inheritance. `loop_closing_parents` picks the
+link to leave out of each loop, because Omni rejects circular `extends`. Parameters and filter-only fields are inherited like any
 other field.
 
 ## LookML Parsing
@@ -116,7 +117,7 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import lkml
 
 
@@ -667,6 +668,9 @@ class _ViewChain:
     ancestors: List[str]
     inherited_source: Optional[ViewSource]
     source: Optional[ViewSource]
+    # Views further up the path whose link was skipped because it closes a
+    # loop. Not empty means the chain is only right for that path.
+    skipped: Set[str] = field(default_factory=set)
 
 
 class _UnresolvedExtends(Exception):
@@ -695,10 +699,14 @@ def _build_chain(
     inherited: Dict[str, InheritedField] = {}
     ancestors: List[str] = []
     inherited_source: Optional[ViewSource] = None
+    skipped: Set[str] = set()
 
     for parent_name in view.extends:
         if parent_name == name or parent_name in path:
-            raise _UnresolvedExtends("circular extends: " + ' → '.join(path + (name, parent_name)))
+            # A loop: Looker skips the link that leads back to a view it is
+            # already resolving, and keeps the rest of the chain
+            skipped.add(parent_name)
+            continue
         candidates = definitions.get(parent_name, [])
         files = sorted({candidate.file_path for candidate in candidates})
         if not candidates:
@@ -706,6 +714,7 @@ def _build_chain(
         if len(files) > 1:
             raise _UnresolvedExtends(f"view `{parent_name}` is defined more than once ({', '.join(files)})")
         parent = _chain(candidates[0], definitions, cache, path + (name,))
+        skipped |= parent.skipped
         for ancestor in parent.ancestors + [parent_name]:
             if ancestor not in ancestors:
                 ancestors.append(ancestor)
@@ -743,7 +752,7 @@ def _build_chain(
     source = inherited_source
     if view.sql_table_name or view.derived_table:
         source = ViewSource(origin=name, sql_table_name=view.sql_table_name, derived_table=view.derived_table)
-    return _ViewChain(inherited, fields, ancestors, inherited_source, source)
+    return _ViewChain(inherited, fields, ancestors, inherited_source, source, skipped - {name})
 
 
 def _chain(
@@ -752,19 +761,84 @@ def _chain(
     cache: Dict[str, Any],
     path: Tuple[str, ...]
 ) -> _ViewChain:
-    """`_build_chain`, computed once per view (a failure is remembered too)"""
+    """
+    `_build_chain`, computed once per view (a failure is remembered too)
+
+    In a loop the chain depends on where the walk started. One that skipped a
+    link to a view of `path` is not remembered, and a remembered one that
+    holds a view of `path` is not used: that view has to be skipped here.
+    """
     cached = cache.get(view.view_name)
     if isinstance(cached, _UnresolvedExtends):
         raise cached
-    if cached is not None:
+    if cached is not None and not set(cached.ancestors) & set(path):
         return cached
     try:
         chain = _build_chain(view, definitions, cache, path)
     except _UnresolvedExtends as e:
         cache[view.view_name] = e
         raise
-    cache[view.view_name] = chain
+    if not chain.skipped:
+        cache[view.view_name] = chain
     return chain
+
+
+def extends_loop(view_name: str, definitions: Dict[str, List[LookerView]]) -> Set[str]:
+    """
+    The views that `view_name` reaches through `extends:` and that reach it
+    back, itself included; empty when it is not part of a loop
+    """
+    def reached_from(start: str) -> Set[str]:
+        found: Set[str] = set()
+        queue = [start]
+        while queue:
+            for candidate in definitions.get(queue.pop(), []):
+                for parent in candidate.extends:
+                    if parent not in found:
+                        found.add(parent)
+                        queue.append(parent)
+        return found
+
+    reached = reached_from(view_name)
+    if view_name not in reached:
+        return set()
+    return {name for name in reached if view_name in reached_from(name)}
+
+
+def loop_closing_parents(
+    definitions: Dict[str, List[LookerView]],
+    rank: Callable[[str], Any]
+) -> Dict[str, List[str]]:
+    """
+    {view: parents whose link closes a loop}, for the views that have one
+
+    Looker accepts views that extend each other (a main view and an add-on
+    view that names the main view back). Omni does not, so one link of each
+    loop has to go. Each loop is walked from its main view, the one `rank`
+    sorts first, and a link back to a view already on the way is the one
+    that closes the loop. Every other link is kept.
+    """
+    closing: Dict[str, List[str]] = {}
+    done: Set[str] = set()
+    for name in sorted(definitions):
+        if name in done:
+            continue
+        loop = extends_loop(name, definitions)
+        done |= loop
+        if not loop:
+            continue
+        visited: Set[str] = set()
+
+        def walk(current: str, path: Tuple[str, ...]):
+            visited.add(current)
+            for parent in definitions[current][0].extends:
+                if parent == current or parent in path:
+                    closing.setdefault(current, []).append(parent)
+                elif parent in loop and parent not in visited:
+                    walk(parent, path + (current,))
+
+        walk(min(loop, key=rank), ())
+    return closing
 
 
 def resolve_view_extends(
@@ -786,9 +860,13 @@ def resolve_view_extends(
     last parent, Omni the first. The same definition arriving twice (a
     shared grandparent) is not a conflict.
 
-    When a parent is missing, declared more than once, the chain is
-    circular, or a name is a different kind of field on two sides,
-    `problem` says why and nothing is inherited.
+    A chain may be circular (a view and its add-on view extend each other).
+    The link back to a view that is already being resolved is skipped, as
+    Looker does, and everything else is inherited.
+
+    When a parent is missing, declared more than once, or a name is a
+    different kind of field on two sides, `problem` says why and nothing is
+    inherited.
     """
     resolution = ViewExtendsResolution(view_name=view.view_name, parents=list(view.extends))
     if not view.extends:

@@ -102,7 +102,8 @@ filters:
 - Filter-only field types: `string`, `number`, `timestamp`, `boolean`, `column`. There is no `date` type.
 - Keys the migrator writes: `type`, `label`, `description`, `group_label`, `hidden`, `suggestion_list` (items with `value` and an optional `label`), `suggest_from_field`, `default_filter`, `filter_single_select_only`.
 - The view name in a token is the Omni view that has the field. A view that extends another names itself.
-- Mustache has no equivalent of Liquid `{% if %}`: it cannot remove SQL text.
+- Mustache has no equivalent of Liquid `{% if %}`: it cannot remove SQL text. A choice between values can be written as `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END`, in SELECT and GROUP BY alike. With no value picked the token is NULL, so the CASE takes its ELSE.
+- `sql:` can read another query view by name: `FROM ${order_facts} f`. Omni writes that view's SQL in a CTE named after it. Not stated in Omni's documentation; checked on a live instance with joins, inside a CTE, over three levels, and with a `query:` view inside. `${view.SQL_TABLE_NAME}` and a bare view name are both errors.
 
 ### 2.3 Template views and `extends`
 
@@ -128,6 +129,7 @@ extends: [base_entity, audit_fields]
 
 - `template: true` marks a view that only exists to be extended. It has no `schema` and no source (`table_name`, `sql`, `query`).
 - `extends:` is a list. The extending view inherits the fields of the listed views and overrides them with its own.
+- Two views cannot extend each other: validation reports "Circular view extension detected". The migrator leaves out the link that closes the loop. A template view may refer to fields it does not have, as long as the view that extends it supplies them (checked on a live instance).
 - When two views in `extends:` define the same field, Omni uses the FIRST one in the list. Looker uses the last. The migrator keeps the Looker order and writes any field the parents disagree on into the extending view, tagged `resolved_from_extends`.
 - A field of the extending view may reference an inherited field with `${field}`.
 
@@ -275,6 +277,7 @@ joins:
 
 - An alias is a view of the topic: an entry under `views:` with `extends: [real_view]`, joined by its own name. Every entry under `views:` is a view, so an alias written with `join_to_view_as` clashes with an entry of the same name ("Relationship alias duplicates view name"), and an entry with no `extends` has no table.
 - A filter token (`{{# view.field.filter }}`) is filled in from a filter on the name the view goes by in the topic. A token that names the real view behind an alias reads as no filter, and the SQL runs unfiltered.
+- The `default_filter` of a filter-only field reaches a token in a field, also under an alias. It reaches a token in the `sql:` of a query view only when the token names a view by its real name; through an alias only a picked value arrives. Checked on a live instance, not stated in Omni's documentation.
 - Topic names must be unique in a model: topic files are not namespaced by folder.
 - `relationships` (topic-scoped join definitions, same keys as section 9) applies to this topic only. `joins` is still required: it declares which views are in the topic and how they nest.
 - `default_filters` is keyed by `view.field`. An entry with `required: true` beside its operator can be changed by users but not removed, and must have a value:

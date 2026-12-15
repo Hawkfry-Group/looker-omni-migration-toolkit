@@ -65,7 +65,8 @@ Notes:
 - The SQL goes under `sql:` and is reformatted with `sqlparse`; Looker's `;;` is removed. SQL that holds Mustache is not reformatted.
 - The schema is read from the table names in the SQL where possible, otherwise `--default-schema`.
 - `${view.SQL_TABLE_NAME}` is replaced by the table name of the referenced view, verbatim, when that view is found under `--looker-repo` and has a literal `sql_table_name` (its own, or inherited through `extends:`). `FROM ${orders.SQL_TABLE_NAME}` becomes `FROM thelook_ecommerce.orders`, and the report lists the substitution under "Table References Substituted". The SQL does not follow the referenced view if its table changes later.
-- The reference is not substituted, and the conversion stops (MANUAL ACTION REQUIRED, exit 1, nothing written for the view), when the referenced view is itself a derived table, is not found or is defined more than once, has a templated table name (Liquid, `${...}` or a `@{constant}`), has no `sql_table_name`, or has refinements. The message says which case it was.
+- When the referenced view is itself a derived table (its own, or inherited), the reference becomes `${view}`: `FROM ${order_facts.SQL_TABLE_NAME} f` becomes `FROM ${order_facts} f`. Omni compiles it to a CTE named after the view, as Looker does, so the inner SQL is not copied and filters on the inner view still reach it. Migrate the inner view too: Omni reports "No such view" until it is in the model. The report lists these under "Derived Tables Read By This One", and names the ones that do not convert and have to be written by hand under the same name.
+- The reference is not substituted, and the conversion stops (MANUAL ACTION REQUIRED, exit 1, nothing written for the view), when the referenced view is a template, is the view itself, is not found or is defined more than once, has a templated table name (Liquid, `${...}` or a `@{constant}`), has no `sql_table_name`, or has refinements. The message says which case it was.
 - Any other `${...}` reference in the SQL stops the conversion the same way.
 - A SQL comment (`-- ...` or `/* ... */`) that holds Liquid is removed from the SQL and listed in the report under "Liquid translated" as "SQL comment containing Liquid removed". It is removed only when the Liquid blocks opened in it are closed in it, or in the comments directly after it: Looker renders Liquid before the SQL is read, so `-- {% if x %}` and a later `-- {% endif %}` around real SQL would make that SQL conditional, and that case still stops the conversion. Comments without Liquid are kept.
 
@@ -115,7 +116,7 @@ filters:
 ```
 
 - The `filters:` block holds the view's parameters and filter-only fields. Ones the view inherits through `extends:` are written on the parent view, and the tokens still name this view.
-- The view converts only when every Liquid construct in the SQL has an exact equivalent (see [../rules/migration_rules.md](../rules/migration_rules.md), "Liquid in SQL"). One `{% if %}`, a tag embedded in a longer quoted string, or a reference that cannot be resolved stops the view, and the error names the construct.
+- The view converts only when every Liquid construct in the SQL has an exact equivalent (see [../rules/migration_rules.md](../rules/migration_rules.md), "Liquid in SQL"). One `{% if %}` that is more than a choice between values by parameter, a tag embedded in a longer quoted string, or a reference that cannot be resolved stops the view, and the error names the construct.
 - The report lists each construct under "Liquid translated". Create the user attributes it names in Omni.
 
 ## Native derived tables

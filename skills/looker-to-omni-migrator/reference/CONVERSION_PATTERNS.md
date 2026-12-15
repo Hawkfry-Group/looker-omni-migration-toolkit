@@ -121,7 +121,7 @@ A topic where `shop` is missing, or stands for a view without `store_name`, does
 
 ```
 price_tier: MANUAL ACTION REQUIRED: dimension type 'tier' has no automatic Omni conversion
-metric_label: MANUAL ACTION REQUIRED: sql uses Liquid that is not converted automatically: `{% if %}` (conditional logic: Omni cannot remove SQL text); `{% else %}` (...); `{% endif %}` (...)
+metric_label: MANUAL ACTION REQUIRED: sql uses Liquid that is not converted automatically: `{% if %}` (conditional logic with no CASE equivalent: ...); `{% else %}` (...); `{% endif %}` (...)
 ```
 
 ## Liquid, parameters and filter-only fields
@@ -185,7 +185,8 @@ filters:
 | `{{ view.f._in_query }}`, `._is_selected`, `._is_filtered` (used as a value) | `{{ view.f.in_query }}`, `.is_selected`, `.is_filtered` |
 | `{{ view._in_query }}` | `{{ view.in_query }}` |
 | `{{ _user_attributes['x'] }}` | `{{ omni_attributes.x }}` |
-| `{% if %}`, `{% elsif %}`, `{% else %}`, `{% assign %}`, loops, Liquid filters (`\| upcase`), any other `{{ ... }}` | not converted (MANUAL); the report names the construct |
+| `{% if view.p._parameter_value == 'a' %} x {% elsif ... %} y {% else %} z {% endif %}` where every test compares a parameter with a fixed value and every branch is one value | `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x WHEN ... THEN y ELSE z END` |
+| Any other `{% if %}`, `{% assign %}`, loops, Liquid filters (`\| upcase`), any other `{{ ... }}` | not converted (MANUAL); the report names the construct |
 
 A SQL block converts only when every construct in it converts. Quote handling is exact:
 
@@ -344,7 +345,7 @@ order_count:
   tags: [metric, mig_phase_0, verified]
 ```
 
-Same pattern for `count`, `sum`, `average`, `min`, `max`, `median`, `list`. `percentile` also writes `percentile: N`.
+Same pattern for `count`, `sum`, `average`, `min`, `max`, `median`, `list`. `percentile` also writes `percentile: N`. With `average_cast_type: DOUBLE PRECISION` in the config file, an average is written with `sql: CAST(${amount} AS DOUBLE PRECISION)`.
 
 ### Calculated
 

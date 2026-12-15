@@ -96,7 +96,8 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | `${field}`, `${view.field}` | unchanged |
 | `dimension_group` with `convert_tz: no` | dimension with `convert_tz: false` |
 | `derived_table: { sql: ... }` | `{view}.query.view` with `sql:` |
-| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at a view with a literal `sql_table_name` | the table name, verbatim; blocked when the view is a derived table, is not found or has a templated table name |
+| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at a view with a literal `sql_table_name` | the table name, verbatim; blocked when the view is not found or has a templated table name |
+| `${view.SQL_TABLE_NAME}` in derived table SQL, pointing at another derived table | `${view}`, which Omni compiles to a CTE named after that view |
 | SQL comment that holds Liquid (`-- {% if %} ...`) | removed from the SQL and listed in the report |
 | `derived_table: { explore_source: ... }` | `{view}.query.view` with `query:` |
 | `filter:`, `parameter:` | filter-only field under the view's `filters:` key (`allowed_value` becomes `suggestion_list`, `default_value` becomes `default_filter`) |
@@ -105,14 +106,17 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | `{% date_start f %}`, `{% date_end f %}` | `{{ filters.view.f.range_start }}`, `{{ filters.view.f.range_end }}` |
 | `{{ view.f._in_query }}`, `._is_selected`, `._is_filtered` | `{{ view.f.in_query }}`, `.is_selected`, `.is_filtered` |
 | `{{ _user_attributes['x'] }}` | `{{ omni_attributes.x }}` |
-| `{% if %}`, `{% assign %}`, loops, Liquid filters | not converted; the SQL block is left out and the construct is named in the report |
+| `{% if view.p._parameter_value == 'a' %} x {% else %} y {% endif %}`, where each branch is one value | `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END` |
+| any other `{% if %}`, `{% assign %}`, loops, Liquid filters | not converted; the SQL block is left out and the construct is named in the report |
 | view `extends: [a, b]` | view `extends: [a, b]`; a field the parents define differently is written into the child (Looker: last parent wins, Omni: first) and tagged `resolved_from_extends` |
 | view `extension: required`, or a view with no table that is only extended | view `template: true`, without `schema` and `table_name` |
 | explore `join` | topic join plus an entry under the topic's `relationships:` |
+| two views that extend each other | the link that closes the loop is left out, every field is kept, and the add-on view becomes a template |
 | `join: shop { from: stores }` | `views: { shop: { extends: [stores] } }` and `join_to_view: shop`, scoped to the topic |
 | explore `from:` / `view_name:` that rename the base view | `base_view: <alias>`, declared in the topic's `views:` block with `extends: [real_view]` |
 | explore or join `view_label` | `label` for that view in the topic's `views:` block |
 | field whose SQL names a join alias (`${shop.store_name}`) | left out of the view file; written in the `views:` block of each topic that has the alias |
+| field that reads a parameter or filter of its own view, joined under an alias | written again in the topic's `views:` block with the alias in the token |
 | explore `access_filter`, `sql_always_where`, `sql_always_having` | topic `access_filters`, `always_where_sql`, `always_having_sql` |
 | explore `always_filter` (`N days ago for N days`, named periods such as `last month`, string values, a number) | topic `default_filters` entry with `required: true`; other expressions are reported |
 | explore `fields: [ALL_FIELDS*, -view.a]` | topic `fields: [all_views.*, -view.a, "-tag:table_key"]` |
@@ -128,7 +132,7 @@ Full rules: [rules/migration_rules.md](rules/migration_rules.md).
 - **Merge into existing Omni views.** Pass `--omni-source-repo PATH` to enrich schema-synced Omni views. A Looker field that reads a differently named column can merge under that existing column's name; the rename is recorded in the report.
 - **Explore analysis.** Pass `--explore-analysis` with `--view` to list the explores that use the view, their restrictions and a topic suggestion. Off by default.
 - **Primary key finder.** A separate script, `scripts/find_primary_keys.py`, for views that end up with no primary key. It tests candidate columns on a sample of the data through the Omni CLI, reports what it finds, and writes the key only with `--apply`. See [docs/PRIMARY_KEYS.md](docs/PRIMARY_KEYS.md).
-- **Configuration.** Pass `--config` with a copy of [config/migration_config.example.yaml](config/migration_config.example.yaml) to set `default_schema`, `curated_folder` and `canonical_mappings` (label renames such as `sku: product`; empty by default).
+- **Configuration.** Pass `--config` with a copy of [config/migration_config.example.yaml](config/migration_config.example.yaml) to set `default_schema`, `curated_folder`, `canonical_mappings` (label renames such as `sku: product`; empty by default) and `average_cast_type` (a cast for average measures, for warehouses such as Redshift; off by default).
 
 ## Known limitations
 
@@ -146,7 +150,7 @@ Full rules: [rules/migration_rules.md](rules/migration_rules.md).
 - References to Looker timeframe fields other than `date` and `raw` (for example `${created_month}`) are reported, not rewritten.
 - Fields that reference a join alias are written by explore mode, which has no scope CSV: they are visible unless Looker hides them.
 - Topic names must be unique in an Omni model. Use `--topic-prefix` when two Looker models have explores of the same name. An explore whose base alias is also the name of another view is not migrated.
-- Liquid converts only in derived table SQL and field `sql:`, only for the constructs in the table above, and only when every construct of the SQL block converts. `{% if %}`, `{% assign %}`, loops and Liquid filters stay manual, as does a `type: unquoted` parameter that is not clearly a whole identifier or a quoted string.
+- Liquid converts only in derived table SQL and field `sql:`, only for the constructs in the table above, and only when every construct of the SQL block converts. An `{% if %}` that is not a choice between values by parameter, `{% assign %}`, loops and Liquid filters stay manual, as does a `type: unquoted` parameter that is not clearly a whole identifier or a quoted string.
 - Not converted: `drill_fields`, `link`, `html`, `map_layer_name`, `case`, `tiers`, and `tier`/`location`/`distance` dimensions.
 - One view per run (no batch mode) and one topic per explore.
 
