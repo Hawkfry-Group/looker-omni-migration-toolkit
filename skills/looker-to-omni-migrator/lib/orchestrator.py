@@ -1711,7 +1711,9 @@ class MigrationOrchestrator:
             lines.append(
                 f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the definition last "
                 f"declared in `{inherited.origin}`, Omni would use the first parent (`{inherited.conflict[0]}`). "
-                + (f"Written into this view with the Looker definition, tagged `{RESOLVED_FROM_EXTENDS_TAG}`."
+                # A parameter or filter-only field has no tags in Omni
+                + ("Written into this view with the Looker definition"
+                   + ("." if inherited.kind in FILTER_KINDS else f", tagged `{RESOLVED_FROM_EXTENDS_TAG}`.")
                    if written else "NOT written: the Looker definition could not be converted (see Not Converted).")
             )
         report_builder.add_advanced_feature(
