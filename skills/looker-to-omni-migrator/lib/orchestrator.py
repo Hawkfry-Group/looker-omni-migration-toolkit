@@ -400,10 +400,10 @@ class MigrationOrchestrator:
             scope = self._resolve_scope(csv_fields, kinds, looker_view, view_name, report_builder, issues, inherited,
                                         filter_fields, inherited_filters)
             in_scope_names: Set[str] = set().union(*scope.values())
-            # A field rewritten from a parent keeps the visibility the CSV gives it there
+            # A field rewritten from a parent keeps the visibility the CSV gives it in the view that writes it there
             parent_scope: Dict[str, Set[str]] = {}
             for name in sorted(retargeted | copied):
-                origin = inheritance.fields[name].origin
+                origin = inherited[name].origin if name in retargeted else inheritance.fields[name].origin
                 if origin not in parent_scope:
                     parent_scope[origin] = {row.get('field') for row in load_and_filter_csv(
                         str(self.csv_path), owner, phase, origin)}
@@ -900,8 +900,10 @@ class MigrationOrchestrator:
         """
         Fields the view inherits in Looker that no link written in its Omni
         `extends:` brings: they come through a link that closes a loop, in
-        this view or in a template it extends. Empty for a view with no loop
-        in its chain. Read from the LookML alone.
+        this view or in a template it extends. Also fields a parent brings
+        with another definition, because the parent resolves the loop from
+        its own side. Empty for a view with no loop in its chain. Read from
+        the LookML alone.
         """
         if view_name not in self._loop_fields_cache:
             resolution = self._view_resolution(view_name)
@@ -912,8 +914,37 @@ class MigrationOrchestrator:
                     chain = self._view_resolution(parent)
                     supplied = self._declared_names(parent) | set(chain.fields if chain is not None else ())
                     missing -= supplied - (self._loop_fields(parent) - self._copied_fields(parent))
+                if any(view_name in self._view_chain_names(parent) for parent in resolution.parents):
+                    missing |= {name for name, inherited in resolution.fields.items()
+                                if not inherited.conflict and name not in self._declared_names(view_name)
+                                and self._definition_in(self._omni_supplier(resolution, name), name) != inherited.data}
             self._loop_fields_cache[view_name] = missing
         return self._loop_fields_cache[view_name]
+
+    def _view_chain_names(self, view_name: str) -> Set[str]:
+        """Every view `view_name` inherits from, itself included"""
+        resolution = self._view_resolution(view_name)
+        return {view_name} | set(resolution.ancestors if resolution is not None else ())
+
+    def _omni_supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
+        """
+        The parent Omni takes an inherited field from: the first one in the
+        written `extends:` that has it. Following it never leads back, because
+        the links that close a loop are not written.
+        """
+        return next((parent for parent in self._omni_parents(resolution)
+                     if self._definition_in(parent, field_name) is not None), None)
+
+    def _definition_in(self, view_name: Optional[str], field_name: str) -> Optional[Dict]:
+        """The definition `view_name` has for a field when it is resolved on its own, None when it has none"""
+        if view_name is None:
+            return None
+        view, resolution = self._cached_view(view_name), self._view_resolution(view_name)
+        inherited = resolution.fields.get(field_name) if resolution is not None else None
+        _, own = {**own_fields(view), **own_filter_fields(view)}.get(field_name, (None, None))
+        if inherited is None:
+            return own
+        return {**inherited.data, **(own or {})}
 
     def _declared_names(self, view_name: str) -> Set[str]:
         """Names of the fields, parameters and filter-only fields the view itself declares"""
@@ -1413,7 +1444,13 @@ class MigrationOrchestrator:
             return view_name
         inherited = resolution.fields[field_name]
         # Parents that disagree, or a link left out of a loop: the view writes the field itself
-        return view_name if inherited.conflict or field_name in self._copied_fields(view_name) else inherited.origin
+        if inherited.conflict or field_name in self._copied_fields(view_name):
+            return view_name
+        # A template of a loop gets it from the view that extends it; any other view from a parent, which may write it
+        if field_name in self._loop_fields(view_name):
+            return inherited.origin
+        supplier = self._omni_supplier(resolution, field_name)
+        return self._filter_origin(supplier, field_name) if supplier else inherited.origin
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1658,7 +1695,7 @@ class MigrationOrchestrator:
             parents = ', '.join(f"`{parent}`" for parent in inherited.conflict)
             lines.append(
                 f"  {name} ({inherited.kind}): defined differently by {parents}. Looker uses the definition last "
-                f"changed in `{inherited.origin}`, Omni would use the first parent (`{inherited.conflict[0]}`). "
+                f"declared in `{inherited.origin}`, Omni would use the first parent (`{inherited.conflict[0]}`). "
                 + (f"Written into this view with the Looker definition, tagged `{RESOLVED_FROM_EXTENDS_TAG}`."
                    if written else "NOT written: the Looker definition could not be converted (see Not Converted).")
             )

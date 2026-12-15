@@ -348,7 +348,42 @@ class TestViewExtends:
         assert result.success, result.error_message
         view, report = output(tmp_path, "orders")
         assert view["dimensions"]["status"]["sql"] == "LOWER(status)"
-        assert "Looker uses the definition last changed in `left`" in report
+        assert "Looker uses the definition last declared in `left`" in report
+
+    def test_parameter_resolved_in_a_parent_is_typed_by_its_uses_there(self, tmp_path):
+        # `middle` writes its own `pick`, so what `left` does with the parameter does not count for `orders`
+        repo = make_repo(tmp_path, """
+            view: picks { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: left { extends: [picks]
+              parameter: pick { label: "Pick" }
+              dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+            view: right { extends: [picks] }
+            view: middle { extends: [left, right] dimension: picked { sql: '{% parameter pick %}' ;; } }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; }
+        """)
+        for view, kind in (("left", "column"), ("middle", "string")):
+            result, _ = migrate(tmp_path, repo, view, [("picked", "dimension")])
+            assert result.success, result.error_message
+            written = output(tmp_path, view)[0]
+            assert "picked" in written["dimensions"] and written["filters"]["pick"]["type"] == kind
+        migrate(tmp_path, repo, "orders", [("picked", "dimension")])
+        assert output(tmp_path, "orders")[0]["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
+
+    @pytest.mark.parametrize("listed, hidden", [("left", True), ("middle", False)])
+    def test_rewritten_field_has_the_visibility_of_the_parent_that_writes_it(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: rates { parameter: rate { type: number } dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: left { extends: [rates] dimension: total { sql: {% parameter rate %} + 2 ;; } }
+            view: right { extends: [rates] }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        scope = csv(tmp_path, [("0", listed, "total", "dimension"), ("0", "orders", "region", "dimension")])
+        result = MigrationOrchestrator(skill_path=SKILL_ROOT, looker_repo=repo, omni_repo=tmp_path / "out" / "views",
+                                       csv_path=scope).migrate_view("orders", 0, "Team A")
+        assert result.success, result.error_message
+        total = output(tmp_path, "orders")[0]["dimensions"]["total"]
+        assert total["sql"] == "{{ filters.orders.rate.value }} + 2" and total.get("hidden", False) is hidden
 
     def test_conflict_field_outside_the_csv_is_written_hidden(self, tmp_path):
         repo = make_repo(tmp_path, CHILD)

@@ -180,3 +180,29 @@ class TestMigration:
                                                                     ("orders_custom", "ok", "dimension")])
         assert "band_label" not in view["dimensions"] and "ok" in view["dimensions"]
         assert any("band_label" in issue and "from view orders" in issue for issue in result.issues)
+
+    def test_parent_that_resolves_a_field_differently_on_its_own(self, tmp_path):
+        # On its own `mix` reaches `extra` through `orders` first, so `addon` wins there. From `orders` it does not
+        repo = make_repo(tmp_path, """
+            view: orders { extends: [mix, extra] sql_table_name: shop.orders ;; dimension: id {} }
+            view: mix { extends: [addon, extra] }
+            view: addon { extends: [orders] dimension: tier { sql: 'addon' ;; } }
+            view: extra { dimension: tier { sql: 'extra' ;; } dimension: same { sql: 'same' ;; } }
+        """)
+        mix, _, _ = migrate(tmp_path, repo, "mix", [("mix", "tier", "dimension")])
+        view, _, _ = migrate(tmp_path, repo, "orders", [("orders", "id", "dimension")])
+        assert view["extends"] == ["mix", "extra"]
+        assert mix["dimensions"]["tier"]["sql"] == "'addon'" and view["dimensions"]["tier"]["sql"] == "'extra'"
+        assert "same" not in view["dimensions"]  # the parents bring this one as it is
+
+    def test_parameter_that_both_sides_of_a_loop_also_get_from_a_shared_parent(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: picks { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: orders { extends: [orders_custom, picks] sql_table_name: shop.orders ;;
+              dimension: id { primary_key: yes } dimension: picked { sql: '{% parameter pick %}' ;; } }
+            view: orders_custom { extends: [orders, picks] }
+        """)
+        view, _, _ = migrate(tmp_path, repo, "orders", [("orders", "picked", "dimension")])
+        assert view["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
+        picks, _, _ = migrate(tmp_path, repo, "picks", [("picks", "pick", "filter")])
+        assert picks["filters"]["pick"]["type"] == "string"
