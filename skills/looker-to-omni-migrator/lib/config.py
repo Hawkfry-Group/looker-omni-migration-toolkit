@@ -21,6 +21,8 @@ curated_folder: curated
 
 canonical_mappings:
   sku: product
+
+average_cast_type: DOUBLE PRECISION
 ```
 
 ## Canonical mappings
@@ -32,8 +34,26 @@ spelled with the old term (`sku_id`) is added as a synonym. Field names, SQL, de
 
 They are EMPTY by default, because the right mappings are specific to your
 business vocabulary, and they are only ever loaded from a `--config` file.
+
+## Average cast type
+
+When a join can repeat rows, Looker and Omni both work out an average as a sum
+divided by a count. Looker casts the sum to a decimal type first, Omni divides
+the column as it is. Where an integer divided by an integer is an integer
+(seen on Redshift), the Omni average of a whole-number column then loses its
+decimals, without an error. Set `average_cast_type` to a decimal type of your
+warehouse and every average measure is written as `CAST(<sql> AS <type>)`.
+
+With no such join Looker writes a plain `AVG(x)`, and Redshift returns a whole
+number for an integer column there too. With the setting on, Omni returns the
+decimals in that case and Looker does not.
+
+It is EMPTY by default, because of that difference, because the right type
+name depends on the warehouse (BigQuery has no `DOUBLE PRECISION`), and
+because many warehouses need no cast.
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional
@@ -53,6 +73,9 @@ DEFAULT_CURATED_FOLDER = "curated"
 # Empty by default - see the module docstring.
 DEFAULT_CANONICAL_MAPPINGS: Dict[str, str] = {}
 
+# A SQL type name: DOUBLE PRECISION, FLOAT64, DECIMAL(18, 4)
+_SQL_TYPE_RE = re.compile(r"[A-Za-z]\w*(?: [A-Za-z]\w*)*(?:\(\d+(?:, ?\d+)?\))?")
+
 
 @dataclass
 class MigrationConfig:
@@ -63,6 +86,7 @@ class MigrationConfig:
     canonical_mappings: Dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CANONICAL_MAPPINGS)
     )
+    average_cast_type: Optional[str] = None
 
     @classmethod
     def load(cls, config_path: Optional[Path] = None) -> "MigrationConfig":
@@ -114,5 +138,14 @@ class MigrationConfig:
                     f"in {config_path}"
                 )
             config.canonical_mappings = {str(k): str(v) for k, v in mappings.items()}
+
+        if data.get("average_cast_type"):
+            cast_type = str(data["average_cast_type"]).strip()
+            if not _SQL_TYPE_RE.fullmatch(cast_type):
+                raise ValueError(
+                    f"average_cast_type must be a SQL type such as DOUBLE PRECISION "
+                    f"or DECIMAL(18, 4) in {config_path}, not {cast_type!r}"
+                )
+            config.average_cast_type = cast_type
 
         return config

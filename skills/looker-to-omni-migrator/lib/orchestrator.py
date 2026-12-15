@@ -166,6 +166,7 @@ from .field_restrictions import (
     looker_list,
 )
 from .omni_models import (
+    AggregateType,
     OmniDimension,
     OmniFilter,
     OmniMeasure,
@@ -575,6 +576,21 @@ class MigrationOrchestrator:
                     action_required=f"Join {', '.join(views)} in every topic that uses these fields."
                 )
 
+            averages = sorted(name for name, measure in omni_measures.items()
+                              if measure.aggregate_type == AggregateType.AVERAGE)
+            if averages and not self.config.average_cast_type:
+                report_builder.add_advanced_feature(
+                    feature="Averages",
+                    status="INFO",
+                    details=f"Average measures written without a cast: {', '.join(averages)}. When a join can repeat "
+                            f"rows, Looker casts to a decimal type before it divides the sum by the count, and Omni "
+                            f"does not.",
+                    action_required="On a warehouse where an integer divided by an integer is an integer (such as "
+                                    "Redshift), compare the averages of whole-number columns in queries with joins. "
+                                    "If decimals are missing, set `average_cast_type` in the --config file and run "
+                                    "again."
+                )
+
             # Field-level access grants on every written field
             for prefixed_name, grants in (looker_view.field_access_grants or {}).items():
                 name = prefixed_name.split(':', 1)[-1]
@@ -970,7 +986,8 @@ class MigrationOrchestrator:
             type_resolver=lambda view, name: self._resolve_cross_view_type(view_resolver(view) or view, name),
             liquid_context=self._liquid_context(looker_view.view_name, goes_by),
             time_groups=time_groups,
-            view_fields=lambda view: self._view_field_info(view_resolver(view))
+            view_fields=lambda view: self._view_field_info(view_resolver(view)),
+            average_cast_type=self.config.average_cast_type
         )
         inherited_measures = {name for name, exposed in inherited.items() if exposed.kind == 'measure'}
         all_dimension_names = (set(looker_view.dimensions) | set(looker_view.dimension_groups)

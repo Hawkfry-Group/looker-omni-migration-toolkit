@@ -258,6 +258,7 @@ dimensions:
 |---------------|------|
 | `count`, `count_distinct`, `sum`, `average`, `min`, `max`, `median`, `list` | `aggregate_type` of the same name |
 | `percentile` | `aggregate_type: percentile` plus `percentile: N` (MANUAL if N is missing) |
+| `average`, with `average_cast_type` set in the config file | `sql: CAST(<sql> AS <type>)`. When a join can repeat rows, Omni divides the sum by the count with no cast, where Looker casts first; on Redshift a whole-number column then loses its decimals. Off by default: with no such join Looker on Redshift shows a whole number too, and Omni with the cast does not |
 | `number`, `string`, `yesno`, `date` | Calculated measure: SQL kept, no `aggregate_type` |
 | anything else (`running_total`, `percent_of_total`, `sum_distinct`, `period_over_period`, …) | Not written; HIGH risk, MANUAL |
 

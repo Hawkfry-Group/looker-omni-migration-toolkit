@@ -38,7 +38,7 @@ Exactly one is required.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--config PATH` | none | YAML with `default_schema`, `curated_folder`, `canonical_mappings`. See `config/migration_config.example.yaml`. A missing or malformed file is an error. |
+| `--config PATH` | none | YAML with `default_schema`, `curated_folder`, `canonical_mappings`, `average_cast_type`. See `config/migration_config.example.yaml`. A missing or malformed file is an error. |
 | `--default-schema NAME` | `analytics` | Used when the schema cannot be read from `sql_table_name` (or derived-table SQL). Overrides `--config`. |
 | `--curated-folder NAME` | `curated` | Written as `folder: <schema>/<curated_folder>`, where `<schema>` is the resolved schema. Overrides `--config`. |
 

@@ -54,7 +54,7 @@ Other flags:
 |------|---------|---------|
 | `--omni-repo PATH` | `./migration/staging/views` (view mode), `./migration/staging/topics` (explore mode) | Output directory. Reports go to the sibling `reports/` directory. |
 | `--omni-source-repo PATH` | none | Searched recursively for `{view}.view.yaml`, `{view}.view` or `{view}.query.view` to merge into. |
-| `--config PATH` | none | YAML config (see `config/migration_config.example.yaml`): `default_schema`, `curated_folder`, `canonical_mappings`. |
+| `--config PATH` | none | YAML config (see `config/migration_config.example.yaml`): `default_schema`, `curated_folder`, `canonical_mappings`, `average_cast_type`. |
 | `--default-schema NAME` | `analytics` | Schema used when it cannot be read from `sql_table_name`. |
 | `--curated-folder NAME` | `curated` | Produces `folder: <schema>/<curated_folder>` in the YAML. |
 | `--unverified` | off | Tag output `unverified` instead of `verified`. |

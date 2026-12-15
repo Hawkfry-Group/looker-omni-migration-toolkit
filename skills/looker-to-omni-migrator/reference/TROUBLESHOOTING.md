@@ -158,6 +158,10 @@ References to the `date` and `raw` timeframes are rewritten (`${created[date]}`)
 
 A field whose SQL names a join alias (`${shop.store_name}`) is listed under "Topic-scoped fields" in the view report. It is written by `--explore`, in the `views:` block of each topic that declares the alias.
 
+### An average has no decimals in Omni and has them in Looker
+
+The column holds whole numbers, the query joins another view, and the warehouse divides integers as integers (seen on Redshift). Set `average_cast_type` in the `--config` file and run the view again. See `config/migration_config.example.yaml` for the side effect.
+
 ### Two explores have the same name
 
 Topic names must be unique in an Omni model. Migrate each with `--topic-prefix` (a name, or `model` for the Looker model file that holds the explore).

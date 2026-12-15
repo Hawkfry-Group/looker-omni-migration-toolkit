@@ -345,7 +345,7 @@ order_count:
   tags: [metric, mig_phase_0, verified]
 ```
 
-Same pattern for `count`, `sum`, `average`, `min`, `max`, `median`, `list`. `percentile` also writes `percentile: N`.
+Same pattern for `count`, `sum`, `average`, `min`, `max`, `median`, `list`. `percentile` also writes `percentile: N`. With `average_cast_type: DOUBLE PRECISION` in the config file, an average is written with `sql: CAST(${amount} AS DOUBLE PRECISION)`.
 
 ### Calculated
 
