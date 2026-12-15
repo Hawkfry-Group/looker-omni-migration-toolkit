@@ -633,6 +633,15 @@ view: reads_back_child { extends: [reads_back] }
 
 view: reads_back_later { derived_table: { sql: SELECT id FROM ${reads_back.SQL_TABLE_NAME} ;; } }
 
+view: mentions_back {
+  derived_table: {
+    sql: SELECT id FROM shop.orders
+      -- FROM ${summary.SQL_TABLE_NAME} WHERE {% condition id %} id {% endcondition %}
+      ;;
+  }
+  dimension: id {}
+}
+
 view: loop_a { derived_table: { sql: SELECT id FROM ${loop_b.SQL_TABLE_NAME} ;; } }
 
 view: loop_b { derived_table: { sql: SELECT id FROM ${loop_a.SQL_TABLE_NAME} ;; } }
@@ -715,6 +724,10 @@ view: summary {
         result, _, _ = table_view(tmp_path, f"SELECT id FROM ${{{name}.SQL_TABLE_NAME}}", expect_success=False)
         assert not result.success and "reads this view back" in result.error_message
         assert not (tmp_path / "out").exists()
+
+    def test_reference_in_a_removed_comment_is_not_a_loop(self, tmp_path):
+        result, view, _ = table_view(tmp_path, "SELECT id FROM ${mentions_back.SQL_TABLE_NAME}")
+        assert "${mentions_back}" in view['sql'] and not any("reads this view back" in i for i in result.issues)
 
     def test_loop_between_the_derived_tables_a_view_reads_is_reported(self, tmp_path):
         result, view, _ = table_view(tmp_path, "SELECT id FROM ${loop_a.SQL_TABLE_NAME}")

@@ -55,7 +55,7 @@ _TOKEN_RE = re.compile(
     r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
     r"|(?P<string>'(?:[^'\\]|''|\\.)*')"
     r"|(?P<quoted>\"[^\"]*\"|`[^`]*`)"
-    r"|(?P<number>\d+(?:\.\d+)?)"
+    r"|(?P<number>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"|(?P<word>[A-Za-z_][\w$]*)"
     r"|(?P<op>::|<=|>=|<>|!=|\|\||\S)",
     re.DOTALL
@@ -77,12 +77,12 @@ _DATE_FUNCTIONS = {'DATE_TRUNC', 'DATETIME_TRUNC', 'TIMESTAMP_TRUNC', 'TRUNC', '
                    'LAST_DAY'}
 _DATE_PARTS = {'MILLENNIUM', 'CENTURY', 'DECADE', 'YEAR', 'ISOYEAR', 'QUARTER', 'MONTH', 'WEEK', 'ISOWEEK', 'DAY', 'DOW',
                'DOY', 'DAYOFWEEK', 'DAYOFYEAR', 'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', 'MICROSECOND', 'EPOCH'}
-# Words that are not a value or a name of their own: what follows one is not an alias
-_JOINS_WORDS = _BINARY_WORDS | {'NOT', 'SIMILAR', 'TO', 'RLIKE', 'REGEXP', 'GLOB', 'ESCAPE', 'COLLATE', 'DIV', 'MOD', 'AT', 'TIME',
-                                'ZONE', 'OVER', 'INTERVAL', 'DATE', 'DATETIME', 'TIMESTAMP', 'FROM'}
-# Words that can end a value after another word or a number
-_ENDS_VALUE = {'END', 'NULL', 'TRUE', 'FALSE', 'UNKNOWN', 'ISNULL', 'NOTNULL', 'PRECISION', 'VARYING', 'ZONE'}
-_ENDS_VALUE |= _DATE_PARTS | {part + 'S' for part in _DATE_PARTS}
+# Operators written as words: a value follows them
+_WORD_OPERATORS = _BINARY_WORDS | {'SIMILAR', 'TO', 'RLIKE', 'REGEXP', 'GLOB', 'ESCAPE', 'COLLATE', 'DIV', 'MOD', 'OVER'}
+# Constants and the last word of a type name or of IS NULL
+_CONSTANTS = {'NULL', 'TRUE', 'FALSE', 'UNKNOWN', 'ISNULL', 'NOTNULL'}
+_TYPE_ENDS = {('DOUBLE', 'PRECISION'), ('CHARACTER', 'VARYING'), ('CHAR', 'VARYING'), ('BIT', 'VARYING'), ('TIME', 'ZONE')}
+_TYPED_LITERALS = {'DATE', 'TIME', 'DATETIME', 'TIMESTAMP', 'INTERVAL'}
 _SIMPLE_VALUE_RE = re.compile(r"\$\{[^}]*\}(?:\.\w+)?|\w+(?:\.\w+)*|'[^'\\]*'")
 
 
@@ -129,18 +129,28 @@ def branch_problem(text: str) -> Optional[str]:
         return f"a branch starts with `{first.text}`, so it is a piece of SQL and not a value"
     if last.word in _BINARY_WORDS | {'NOT'} or last.text in _OPERATORS or last.text in ('.', '::'):
         return f"a branch ends with `{last.text}`, so it is a piece of SQL and not a value"
-    if len(tokens) > 1 and _is_alias(tokens[-2], last):
+    if len(tokens) > 1 and _is_alias(tokens):
         return f"a branch ends with `{last.text}` after a complete value, so it looks like an alias"
     return None
 
 
-def _is_alias(previous: Token, last: Token) -> bool:
-    """True when `last` is a name right after a complete value (`SUM(x) total`, with no AS)"""
-    if last.kind not in ('word', 'quoted') or last.word in _ENDS_VALUE:
+def _is_alias(tokens: List[Token]) -> bool:
+    """True when the last token is a name right after a complete value (`SUM(x) total`, with no AS)"""
+    previous, last = tokens[-2], tokens[-1]
+    if last.kind not in ('word', 'quoted') or last.word in _CONSTANTS | {'END'}:
         return False
-    if previous.kind == 'word':
-        return previous.word not in _JOINS_WORDS
-    return previous.kind in ('ref', 'string', 'quoted', 'number', 'liquid') or previous.text in (')', ']')
+    if (previous.word, last.word) in _TYPE_ENDS:
+        return False
+    if last.word.rstrip('S') in _DATE_PARTS and any(token.word == 'INTERVAL' for token in tokens[:-2]):
+        return False  # INTERVAL 1 DAY
+    if previous.kind != 'word':
+        return previous.kind in ('ref', 'string', 'quoted', 'number', 'liquid') or previous.text in (')', ']')
+    # `t.date` and a first word such as `mod` are columns, whatever the word means elsewhere
+    is_column = len(tokens) > 2 and tokens[-3].text == '.'
+    if previous.word == 'NOT' or (previous.word in _TYPED_LITERALS and last.text.startswith('"')):
+        return is_column
+    is_operator = previous.word in _WORD_OPERATORS or (len(tokens) > 3 and tokens[-3].word == 'TIME' and previous.word == 'ZONE')
+    return is_column or len(tokens) == 2 or not is_operator
 
 
 def position_problem(sql: str, start: int, end: int, branches: List[str]) -> Optional[str]:

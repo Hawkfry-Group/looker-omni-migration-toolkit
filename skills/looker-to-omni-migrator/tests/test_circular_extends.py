@@ -217,3 +217,34 @@ class TestMigration:
         """)
         middle, _, _ = migrate(tmp_path, repo, "middle", [("orders_custom", "picked", "dimension")])
         assert middle["filters"]["pick"]["type"] == "column" and "hidden" not in middle["filters"]["pick"]
+
+    def test_use_in_a_template_counts_for_the_view_that_settles_the_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: right {
+              parameter: pick { type: unquoted allowed_value: { value: "b" } }
+              derived_table: { sql: SELECT '{% parameter pick %}' AS id ;; }
+              dimension: id { primary_key: yes }
+            }
+            view: orders { extends: [orders_custom, left, right] sql_table_name: shop.orders ;; }
+            view: orders_custom { extends: [orders] dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+        """)
+        rows = [("orders_custom", "picked", "dimension"), ("right", "id", "dimension")]
+        orders, _, _ = migrate(tmp_path, repo, "orders", rows)
+        assert orders["filters"]["pick"]["type"] == "column" and "picked" in orders["dimensions"]
+        custom, _, _ = migrate(tmp_path, repo, "orders_custom", rows)
+        assert "picked" in custom["dimensions"]
+        assert orchestrator(tmp_path, repo, rows).migrate_view("right", 0, "Team A").success
+
+    @pytest.mark.parametrize("listed, hidden", [("orders", False), ("right", True)])
+    def test_copied_field_has_the_visibility_of_the_view_that_settles_it(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: left { dimension: tier { sql: 'left' ;; } }
+            view: right { dimension: tier { sql: 'right' ;; } }
+            view: orders { extends: [orders_custom, left, right] sql_table_name: shop.orders ;; }
+            view: orders_custom { extends: [orders] dimension: own {} }
+        """, "explore: orders_custom {}\n")
+        view, _, _ = migrate(tmp_path, repo, "orders_custom", [(listed, "tier", "dimension"),
+                                                               ("orders_custom", "own", "dimension")])
+        assert view["dimensions"]["tier"]["sql"] == "'right'"
+        assert view["dimensions"]["tier"].get("hidden", False) is hidden

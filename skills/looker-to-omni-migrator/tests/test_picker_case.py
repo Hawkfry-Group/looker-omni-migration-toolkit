@@ -116,6 +116,9 @@ class TestRefused:
         ("{% if level._parameter_value == 'a' %} SELECT 1 {% else %} SELECT 2 {% endif %}", "holds `SELECT`"),
         ("SELECT {% if level._parameter_value == 'a' %} x AS v {% else %} y AS v {% endif %}", "holds `AS`"),
         ("SELECT {% if level._parameter_value == 'a' %} x v {% else %} y v {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} SUM(x) days {% else %} 0 {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} t.date v {% else %} t.time v {% endif %}", "looks like an alias"),
+        ("SELECT {% if level._parameter_value == 'a' %} date v {% else %} zone v {% endif %}", "looks like an alias"),
         ("SELECT {% if level._parameter_value == 'a' %} SUM(x) \"v\" {% else %} 0 {% endif %}", "looks like an alias"),
         ("SELECT {% if level._parameter_value == 'a' %} ${city} v {% else %} 0 {% endif %}", "looks like an alias"),
         ("SELECT {% if level._parameter_value == 'a' %} CASE WHEN x THEN 1 END v {% else %} 0 {% endif %}", "looks like an alias"),
@@ -158,7 +161,9 @@ class TestRefused:
                                       "a::double precision", "DATE '2026-01-01'",
                                       "d + INTERVAL 1 DAY", "d - INTERVAL '3' days", "a IS NOT NULL", "a IS TRUE",
                                       "NOT a", "d AT TIME ZONE tz", "a COLLATE \"de\"", "a DIV b", "t.a", "a LIKE b",
-                                      "RANK() OVER w", "a NOT IN (1, 2)"])
+                                      "RANK() OVER w", "a NOT IN (1, 2)", "SUM(x) / 1e6", "1.5E-3 * a",
+                                      "d + INTERVAL (a + 1) DAY", "INTERVAL '1' YEAR TO MONTH", "DATE \"2026-01-01\"",
+                                      "a::character varying", "a MOD b", "t.days"])
     def test_complete_expressions(self, text):
         assert branch_problem(text) is None
 

@@ -146,6 +146,7 @@ from .liquid_translator import (
     translate_liquid,
     unquoted_use_form,
 )
+from .picker_case import tokenize
 from .looker_parser import (
     LookerView,
     ViewExtendsResolution,
@@ -377,7 +378,7 @@ class MigrationOrchestrator:
                                if name not in declared_names} if inheritance else {}
             # Parameters and filter-only fields this view writes, and the ones a parent writes
             filter_fields = own_filter_fields(looker_view)
-            inherited_filters = {name: f.origin for name, f in inheritance.fields.items()
+            inherited_filters = {name: self._filter_origin(view_name, name) for name, f in inheritance.fields.items()
                                  if f.kind in FILTER_KINDS and name not in filter_fields} if inheritance else {}
             print(f"      ✓ Found: {looker_view.file_path}")
             print(f"      ✓ Dimensions: {len(looker_view.dimensions)}")
@@ -935,8 +936,12 @@ class MigrationOrchestrator:
         in turn. A view that settles a conflict or declares the field itself
         shows it only when it is listed there.
         """
-        while name not in self._copied_fields(resolution.view_name):
-            parent = self._omni_supplier(resolution, name)
+        seen: Set[str] = set()
+        while resolution.view_name not in seen:
+            seen.add(resolution.view_name)
+            # A copied field comes through the link that is not written
+            parent = (resolution.fields[name].via if name in self._copied_fields(resolution.view_name)
+                      else self._omni_supplier(resolution, name))
             if parent is None:
                 return False
             if listed(parent, name):
@@ -945,7 +950,7 @@ class MigrationOrchestrator:
             if (resolution is None or name in self._declared_names(parent) or name not in resolution.fields
                     or resolution.fields[name].conflict):
                 return False
-        return listed(resolution.fields[name].origin, name)
+        return False
 
     def _omni_supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
         """
@@ -1458,8 +1463,12 @@ class MigrationOrchestrator:
                                looker_type='time', timeframe=timeframe), None
         return None, f"`{ref}` is not a field of view `{target_view}`"
 
-    def _filter_origin(self, view_name: str, field_name: str) -> str:
-        """The view whose migration writes a parameter or filter-only field `view_name` has"""
+    def _filter_origin(self, view_name: str, field_name: str, seen: Tuple[str, ...] = ()) -> str:
+        """
+        The view whose migration writes a parameter or filter-only field
+        `view_name` has. `seen` holds the views already asked, so that a loop
+        of templates ends.
+        """
         declared = self._cached_view(view_name)
         resolution = self._view_resolution(view_name)
         if declared is None or field_name in own_filter_fields(declared):
@@ -1470,11 +1479,12 @@ class MigrationOrchestrator:
         # Parents that disagree, or a link left out of a loop: the view writes the field itself
         if inherited.conflict or field_name in self._copied_fields(view_name):
             return view_name
-        # A template of a loop gets it from the view that extends it; any other view from a parent, which may write it
-        if field_name in self._loop_fields(view_name):
+        # A template of a loop gets it from the view that extends it, any other view from a parent. Either may write it
+        supplier = (inherited.via if field_name in self._loop_fields(view_name)
+                    else self._omni_supplier(resolution, field_name))
+        if supplier is None or supplier in seen:
             return inherited.origin
-        supplier = self._omni_supplier(resolution, field_name)
-        return self._filter_origin(supplier, field_name) if supplier else inherited.origin
+        return self._filter_origin(supplier, field_name, seen + (view_name,))
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1531,7 +1541,8 @@ class MigrationOrchestrator:
                 if view is None:
                     continue
                 blocks = self._sql_blocks(view)
-                if not (view.derived_table or view.sql_table_name):
+                # A template passes the derived table on and does not write it
+                if not (view.derived_table or view.sql_table_name or self._view_template_decision(view)[0]):
                     blocks.append(self._derived_sql(name))
                 for sql in blocks:
                     if not has_liquid(sql):
@@ -2495,8 +2506,10 @@ class MigrationOrchestrator:
                     f"`{by}` redeclares join `{join}` inherited from `{inherited_from}` without all of its parameters. "
                     f"The parameters it leaves out were kept from `{inherited_from}`; verify the merged join."
                 ))
-        for attribute, by, inherited_from in resolution.overridden_settings:
-            if attribute == 'access_filters':
+        by = resolution.explore.sources.get('access_filters')  # the last one to set them: the ones written
+        replaced = [origin for attribute, _, origin in resolution.overridden_settings if attribute == 'access_filters']
+        for inherited_from in dict.fromkeys(replaced):
+            if inherited_from != by:
                 manual.append((
                     "Access filters: child replaces the parent's",
                     f"Both `{by}` and `{inherited_from}` define access_filter. Only those of `{by}` were written; "
@@ -3802,7 +3815,9 @@ class MigrationOrchestrator:
         found: Set[str] = set()
         queue = [view_name]
         while queue:
-            for name in _SQL_TABLE_NAME_RE.findall(self._derived_sql(queue.pop())):
+            # A comment reads nothing, and one that holds Liquid is removed
+            code = ' '.join(token.text for token in tokenize(self._derived_sql(queue.pop())) if token.kind != 'comment')
+            for name in _SQL_TABLE_NAME_RE.findall(code):
                 if name not in found:
                     found.add(name)
                     queue.append(name)

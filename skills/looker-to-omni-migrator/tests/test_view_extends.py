@@ -410,6 +410,31 @@ class TestViewExtends:
         assert view["filters"]["source"]["type"] == "column"
         assert "{{ filters.summary.source.value }}" in view["sql"]
 
+    def test_derived_table_a_template_passes_on_does_not_type_its_parameter(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: summary_base {
+              parameter: source { type: unquoted allowed_value: { value: "a" } }
+              derived_table: { sql: SELECT 1 AS id FROM {% parameter source %} ;; }
+            }
+            view: middle { extension: required extends: [summary_base] parameter: source { default_value: "a" } }
+            view: summary { extends: [middle]
+              derived_table: { sql: SELECT '{% parameter source %}' AS id ;; }
+              dimension: id { primary_key: yes } }
+        """)
+        result, _ = migrate(tmp_path, repo, "summary", [("id", "dimension")])
+        assert result.success, result.error_message
+
+    def test_parameter_listed_under_the_child_is_sent_to_the_view_that_writes_it(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: string label: "Left" } }
+            view: right { parameter: pick { type: string label: "Right" } }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        result, _ = migrate(tmp_path, repo, "orders", [("region", "dimension"), ("pick", "filter")])
+        text = '\n'.join(result.issues) + output(tmp_path, "orders")[1]
+        assert "pick (from `middle`)" in text and "pick (from `right`)" not in text
+
     def test_conflict_report_says_tagged_only_for_fields_that_have_tags(self, tmp_path):
         repo = make_repo(tmp_path, """
             view: left { parameter: pick { type: string label: "Left" } dimension: tier { sql: 'l' ;; } }
