@@ -310,6 +310,7 @@ class MigrationOrchestrator:
         self._topic_scoped_cache: Dict[str, Dict[str, Set[str]]] = {}
         self._loop_parents_cache: Optional[Dict[str, List[str]]] = None
         self._loop_fields_cache: Dict[str, Set[str]] = {}
+        self._source_stack: List[str] = []  # derived tables whose source is being checked
 
         # Raises ValueError on duplicate grant names
         self.access_grants = load_access_grants(str(looker_repo))
@@ -947,7 +948,7 @@ class MigrationOrchestrator:
             parent = self._supplier(resolution, name)
             if parent is None:
                 return False
-            if listed(parent, name):
+            if name not in self._loop_fields(parent) - self._copied_fields(parent) and listed(parent, name):
                 return True
             resolution = self._view_resolution(parent)
             if (resolution is None or name in self._declared_names(parent) or name not in resolution.fields
@@ -2038,9 +2039,10 @@ class MigrationOrchestrator:
         """Report a resolved `extends:` chain and what it brings that is not carried"""
         parents = self._omni_parents(resolution)
         through_loop = self._loop_fields(looker_view.view_name)
+        written_here = through_loop | self._declared_names(looker_view.view_name)
         origins: Dict[str, List[str]] = {}
         for name, inherited in sorted(resolution.fields.items()):
-            if name not in through_loop and not inherited.conflict:
+            if name not in written_here and not inherited.conflict:
                 origins.setdefault(self._written_by(looker_view.view_name, name), []).append(name)
         details = [
             f"`extends: [{', '.join(parents)}]` written to the view (same order as Looker)." if parents
@@ -3758,10 +3760,9 @@ class MigrationOrchestrator:
         def substitute(match):
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
-            if _in_comment(sql, match) and (name == current_view or self._is_query_view(name)):
-                return name  # a comment reads nothing: the name, and no reference
             if name != current_view and self._is_query_view(name):
-                if current_view in self._derived_tables_read_by(name):
+                # A reference in a comment is written like any other, and is no loop
+                if not _in_comment(sql, match) and current_view in self._derived_tables_read_by(name):
                     problems.append(f"`{reference}`: view `{name}` reads this view back, directly or through other "
                                     f"derived tables")
                     return match.group(0)
@@ -3835,9 +3836,17 @@ class MigrationOrchestrator:
         return found
 
     def _nested_source(self, view_name: str) -> Tuple[Optional[str], Optional[str]]:
-        """(schema, None) when the source of a derived table converts, else (None, reason)"""
+        """
+        (schema, None) when the source of a derived table converts, else
+        (None, reason). (None, None) when it is being checked already: only
+        references in comments lead back, `_substitute_table_references`
+        stops the others.
+        """
+        if view_name in self._source_stack:
+            return None, None
         resolution = self._view_resolution(view_name)
         source = resolution.source if resolution is not None and not resolution.problem else None
+        self._source_stack.append(view_name)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 schema, _ = self._determine_view_source(
@@ -3847,6 +3856,8 @@ class MigrationOrchestrator:
             return schema, None
         except ValueError as e:
             return None, str(e).replace(f"{MANUAL}: ", '').replace(". Migrate this view manually", '')
+        finally:
+            self._source_stack.pop()
 
     def _clean_sql_for_omni(self, sql: str) -> str:
         """Remove `${TABLE}.` prefixes from derived table SQL"""

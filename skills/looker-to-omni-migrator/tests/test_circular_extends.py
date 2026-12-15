@@ -249,11 +249,12 @@ class TestMigration:
         assert view["dimensions"]["tier"]["sql"] == "'right'"
         assert view["dimensions"]["tier"].get("hidden", False) is hidden
 
-    def test_field_copied_through_a_template_keeps_the_visibility_of_the_main_view(self, tmp_path):
+    @pytest.mark.parametrize("listed, hidden", [("orders", False), ("orders_custom", True)])  # the template has no `id`
+    def test_field_copied_through_a_template_keeps_the_visibility_of_the_main_view(self, tmp_path, listed, hidden):
         repo = make_repo(tmp_path, """
             view: orders { extends: [orders_custom] sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }
             view: orders_custom { extends: [orders] dimension: own {} }
             view: returns { extends: [orders_custom] sql_table_name: shop.returns ;; dimension: reason {} }
         """, "explore: returns {}\n")
-        view, _, _ = migrate(tmp_path, repo, "returns", [("orders", "id", "dimension"), ("returns", "reason", "dimension")])
-        assert "hidden" not in view["dimensions"]["id"]
+        view, _, _ = migrate(tmp_path, repo, "returns", [(listed, "id", "dimension"), ("returns", "reason", "dimension")])
+        assert view["dimensions"]["id"].get("hidden", False) is hidden

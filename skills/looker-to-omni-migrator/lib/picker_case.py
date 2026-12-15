@@ -52,8 +52,8 @@ class Token(NamedTuple):
 _TOKEN_RE = re.compile(
     r"(?P<liquid>\{%.*?%\}|\{\{.*?\}\})"
     r"|(?P<ref>\$\{[^}]*\})"
+    r"|(?P<string>\$(?P<tag>\w*)\$.*?\$(?P=tag)\$|'(?:[^'\\]|''|\\.)*')"
     r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
-    r"|(?P<string>'(?:[^'\\]|''|\\.)*')"
     r"|(?P<quoted>\"[^\"]*\"|`[^`]*`)"
     r"|(?P<number>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"|(?P<word>[A-Za-z_][\w$]*)"
@@ -150,7 +150,7 @@ def _is_alias(tokens: List[Token]) -> bool:
     previous, last = tokens[-2], tokens[-1]
     if last.kind not in ('word', 'quoted') or last.word in _CONSTANTS | {'END'}:
         return False
-    if previous.end == last.start:
+    if previous.end == last.start and previous.kind != 'op':
         return False  # one literal in two tokens: 0xFF, r"^a"
     if (previous.word, last.word) in _TYPE_ENDS or _ends_interval(tokens):
         return False
@@ -170,7 +170,7 @@ def _ends_interval(tokens: List[Token]) -> bool:
     if tokens[-1].word.rstrip('S') not in _DATE_PARTS:
         return False
     index = len(tokens) - 2
-    while index > 0 and (tokens[index].text in ('.', ')') or tokens[index].kind != 'op'):
+    while index > 0 and (tokens[index].text in ('.', ')', '*', '/') or tokens[index].kind != 'op'):
         if tokens[index].word == 'INTERVAL' or tokens[index].word in _DATE_PARTS | {'END'}:
             break
         index -= 1

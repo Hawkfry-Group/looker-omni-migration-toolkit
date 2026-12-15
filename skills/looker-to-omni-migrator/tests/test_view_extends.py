@@ -440,6 +440,14 @@ class TestViewExtends:
             assert result.success, result.error_message
             assert load_yaml(tmp_path / "out" / "views" / f"{view}.query.view")["filters"]["pick"]["type"] == kind
 
+    def test_inheritance_summary_leaves_out_what_the_view_writes_itself(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: orders { extends: [audit_fields] sql_table_name: shop.orders ;; dimension: status { label: "Own" } }
+        """)
+        migrate(tmp_path, repo, "orders", [("status", "dimension")])
+        line = next(line for line in output(tmp_path, "orders")[1].splitlines() if "are not copied here" in line)
+        assert "from `audit_fields`: updated_by" in line and "status" not in line
+
     def test_parameter_listed_under_the_child_is_sent_to_the_view_that_writes_it(self, tmp_path):
         repo = make_repo(tmp_path, """
             view: left { parameter: pick { type: string label: "Left" } }

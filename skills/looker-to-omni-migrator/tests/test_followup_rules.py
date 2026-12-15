@@ -733,12 +733,18 @@ view: summary {
 
     @pytest.mark.parametrize('sql', [
         "SELECT id FROM ${comments_back.SQL_TABLE_NAME}",
-        "SELECT id FROM shop.orders /* FROM ${comments_back.SQL_TABLE_NAME} */",
-        "SELECT id FROM shop.orders -- was ${summary.SQL_TABLE_NAME}"])
-    def test_reference_in_a_kept_comment_reads_nothing(self, tmp_path, sql):
-        result, view, report = table_view(tmp_path, sql)
-        assert ("${comments_back}" in view['sql']) is ("/*" not in sql and "--" not in sql)
+        "SELECT id FROM shop.orders /* FROM ${comments_back.SQL_TABLE_NAME} */"])
+    def test_reference_in_a_kept_comment_is_not_a_loop(self, tmp_path, sql):
+        result, view, _ = table_view(tmp_path, sql)
+        assert "${comments_back}" in view['sql']
         assert not any("derived table" in issue for issue in result.issues)
+
+    @pytest.mark.parametrize('text', ["$$\\s*--+$$", "$re$--$re$", '"""--"""', "r'\\'--'"])
+    def test_dashes_in_a_literal_never_lose_a_reference(self, tmp_path, text):
+        _, view, report = table_view(
+            tmp_path, f"SELECT REGEXP_REPLACE(id, {text}, '-') AS id FROM ${{store_facts.SQL_TABLE_NAME}}")
+        assert "${store_facts}" in view['sql'] and view['schema'] == 'retail'
+        assert "Migrate these views too (store_facts)" in report
 
     def test_loop_between_the_derived_tables_a_view_reads_is_reported(self, tmp_path):
         result, view, _ = table_view(tmp_path, "SELECT id FROM ${loop_a.SQL_TABLE_NAME}")
