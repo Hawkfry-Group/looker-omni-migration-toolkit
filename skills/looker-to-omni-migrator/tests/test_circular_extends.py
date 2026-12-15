@@ -206,3 +206,14 @@ class TestMigration:
         assert view["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
         picks, _, _ = migrate(tmp_path, repo, "picks", [("picks", "pick", "filter")])
         assert picks["filters"]["pick"]["type"] == "string"
+
+    def test_parameter_a_template_only_gets_through_the_loop_comes_from_the_other_parent(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: unquoted allowed_value: { value: "a" } } }
+            view: right { parameter: pick { type: unquoted allowed_value: { value: "b" } } }
+            view: middle { extends: [left, right] }
+            view: orders { extends: [orders_custom, middle] sql_table_name: shop.orders ;; dimension: id {} }
+            view: orders_custom { extends: [orders] dimension: picked { sql: ${TABLE}.{% parameter pick %} ;; } }
+        """)
+        middle, _, _ = migrate(tmp_path, repo, "middle", [("orders_custom", "picked", "dimension")])
+        assert middle["filters"]["pick"]["type"] == "column" and "hidden" not in middle["filters"]["pick"]

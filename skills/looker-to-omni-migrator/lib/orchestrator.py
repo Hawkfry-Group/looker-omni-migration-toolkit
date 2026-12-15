@@ -118,7 +118,7 @@ import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .access_grant_parser import load_access_grants
 from .config import MigrationConfig
@@ -399,15 +399,17 @@ class MigrationOrchestrator:
             scope = self._resolve_scope(csv_fields, kinds, looker_view, view_name, report_builder, issues, inherited,
                                         filter_fields, inherited_filters)
             in_scope_names: Set[str] = set().union(*scope.values())
-            # A field rewritten from a parent keeps the visibility the CSV gives it in the view that writes it there
+            # A field rewritten from a parent keeps the visibility it has in that parent
             parent_scope: Dict[str, Set[str]] = {}
-            for name in sorted(retargeted | copied):
-                origin = inherited[name].origin if name in retargeted else inheritance.fields[name].origin
-                if origin not in parent_scope:
-                    parent_scope[origin] = {row.get('field') for row in load_and_filter_csv(
-                        str(self.csv_path), owner, phase, origin)}
-                if name in parent_scope[origin]:
-                    in_scope_names.add(name)
+
+            def listed(view: str, name: str) -> bool:
+                if view not in parent_scope:
+                    parent_scope[view] = {row.get('field') for row in load_and_filter_csv(
+                        str(self.csv_path), owner, phase, view)}
+                return name in parent_scope[view]
+
+            in_scope_names |= {name for name in retargeted | copied
+                               if self._visible_through_extends(inheritance, name, listed)}
 
             self._flag_view_features(looker_view, report_builder, issues, resolution)
 
@@ -925,20 +927,43 @@ class MigrationOrchestrator:
         resolution = self._view_resolution(view_name)
         return {view_name} | set(resolution.ancestors if resolution is not None else ())
 
+    def _visible_through_extends(self, resolution: ViewExtendsResolution, name: str,
+                                 listed: Callable[[str, str], bool]) -> bool:
+        """
+        Whether the CSV shows an inherited field in the parent it comes from:
+        listed under that parent, or under the view that parent takes it from
+        in turn. A view that settles a conflict or declares the field itself
+        shows it only when it is listed there.
+        """
+        while name not in self._copied_fields(resolution.view_name):
+            parent = self._omni_supplier(resolution, name)
+            if parent is None:
+                return False
+            if listed(parent, name):
+                return True
+            resolution = self._view_resolution(parent)
+            if (resolution is None or name in self._declared_names(parent) or name not in resolution.fields
+                    or resolution.fields[name].conflict):
+                return False
+        return listed(resolution.fields[name].origin, name)
+
     def _omni_supplier(self, resolution: ViewExtendsResolution, field_name: str) -> Optional[str]:
         """
         The parent Omni takes an inherited field from: the first one in the
-        written `extends:` that has it. Following it never leads back, because
-        the links that close a loop are not written.
+        written `extends:` that has it. A template that only gets the field
+        through a loop does not have it in Omni. Following it never leads
+        back, because the links that close a loop are not written.
         """
         return next((parent for parent in self._omni_parents(resolution)
-                     if self._definition_in(parent, field_name) is not None), None)
+                     if self._definition_in(parent, field_name) is not None
+                     and field_name not in self._loop_fields(parent) - self._copied_fields(parent)), None)
 
     def _definition_in(self, view_name: Optional[str], field_name: str) -> Optional[Dict]:
         """The definition `view_name` has for a field when it is resolved on its own, None when it has none"""
         if view_name is None:
             return None
-        view, resolution = self._cached_view(view_name), self._view_resolution(view_name)
+        # The first definition when one file holds several, as `resolve_view_extends` reads it
+        view, resolution = self._load_views()[0][view_name][0], self._view_resolution(view_name)
         inherited = resolution.fields.get(field_name) if resolution is not None else None
         _, own = {**own_fields(view), **own_filter_fields(view)}.get(field_name, (None, None))
         if inherited is None:

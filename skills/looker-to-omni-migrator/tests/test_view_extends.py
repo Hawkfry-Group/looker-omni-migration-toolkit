@@ -369,6 +369,31 @@ class TestViewExtends:
         migrate(tmp_path, repo, "orders", [("picked", "dimension")])
         assert output(tmp_path, "orders")[0]["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
 
+    @pytest.mark.parametrize("listed, hidden", [("rates", False), ("middle", False), ("other", True)])
+    def test_visibility_follows_a_field_rewritten_at_every_level(self, tmp_path, listed, hidden):
+        repo = make_repo(tmp_path, """
+            view: rates { parameter: rate { type: number } dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: middle { extends: [rates] }
+            view: orders { extends: [middle] sql_table_name: shop.orders ;; dimension: region {} }
+        """)
+        scope = csv(tmp_path, [("0", listed, "total", "dimension"), ("0", "orders", "region", "dimension")])
+        result = MigrationOrchestrator(skill_path=SKILL_ROOT, looker_repo=repo, omni_repo=tmp_path / "out" / "views",
+                                       csv_path=scope).migrate_view("orders", 0, "Team A")
+        assert result.success, result.error_message
+        assert output(tmp_path, "orders")[0]["dimensions"]["total"].get("hidden", False) is hidden
+
+    def test_view_defined_twice_in_a_file_does_not_stop_the_others(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: twice { dimension: a {} }
+            view: twice { dimension: a {} }
+            view: rates { parameter: rate { type: number } }
+            view: uses_twice { extends: [twice, rates] dimension: total { sql: {% parameter rate %} + 1 ;; } }
+            view: orders { sql_table_name: shop.orders ;; parameter: pick { type: number } dimension: region {} }
+        """)
+        for view, field in (("orders", "region"), ("uses_twice", "total")):
+            result, _ = migrate(tmp_path, repo, view, [(field, "dimension")])
+            assert result.success, result.error_message
+
     def test_redeclared_parameter_is_typed_by_the_derived_table_the_view_inherits(self, tmp_path):
         repo = make_repo(tmp_path, """
             view: summary_base {
