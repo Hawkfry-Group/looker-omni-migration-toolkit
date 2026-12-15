@@ -157,6 +157,7 @@ class TestRefused:
         ("{% if level._parameter_value == 'a' %} x {% else %} y {% elsif level._parameter_value == 'b' %} z {% endif %}",
          "after `{% else %}`"),
         ("'{% if level._parameter_value == 'a' %}x{% endif %}'", "quoted string"),
+        ("F(s, $$^{% if level._parameter_value == 'a' %}abc{% else %}xyz{% endif %}_$$, '')", "where a value stands"),
     ])
     def test_reason_is_named(self, sql, reason):
         assert reason in refused(sql)
@@ -168,7 +169,7 @@ class TestRefused:
                                       "NOT a", "d AT TIME ZONE tz", "a COLLATE \"de\"", "a DIV b", "t.a", "a LIKE b",
                                       "RANK() OVER w", "a NOT IN (1, 2)", "SUM(x) / 1e6", "1.5E-3 * a",
                                       "d + INTERVAL (a + 1) DAY", "INTERVAL '1' YEAR TO MONTH", "DATE \"2026-01-01\"",
-                                      "a::character varying", "x & 0xFF", 'r"^a.*"', "b'ab'", "d + INTERVAL -1 DAY", "d + INTERVAL t.n DAY", "d - INTERVAL 7 * n DAY",
+                                      "a::character varying", "x & 0xFF", 'r"^a.*"', "b'ab'", "d + INTERVAL -1 DAY", "d + INTERVAL t.n DAY", "d - INTERVAL 7 * n DAY", "d - INTERVAL DAYOFWEEK(d) DAY",
                                       "d + INTERVAL ABS(n) DAY", "a MOD b", "t.days"])
     def test_complete_expressions(self, text):
         assert branch_problem(text) is None

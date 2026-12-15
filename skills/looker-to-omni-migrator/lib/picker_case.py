@@ -52,8 +52,8 @@ class Token(NamedTuple):
 _TOKEN_RE = re.compile(
     r"(?P<liquid>\{%.*?%\}|\{\{.*?\}\})"
     r"|(?P<ref>\$\{[^}]*\})"
-    r"|(?P<string>\$(?P<tag>\w*)\$.*?\$(?P=tag)\$|'(?:[^'\\]|''|\\.)*')"
     r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
+    r"|(?P<string>'(?:[^'\\]|''|\\.)*')"
     r"|(?P<quoted>\"[^\"]*\"|`[^`]*`)"
     r"|(?P<number>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"|(?P<word>[A-Za-z_][\w$]*)"
@@ -171,7 +171,8 @@ def _ends_interval(tokens: List[Token]) -> bool:
         return False
     index = len(tokens) - 2
     while index > 0 and (tokens[index].text in ('.', ')', '*', '/') or tokens[index].kind != 'op'):
-        if tokens[index].word == 'INTERVAL' or tokens[index].word in _DATE_PARTS | {'END'}:
+        is_call = tokens[index + 1].text == ')'  # DAYOFWEEK(d) is a function, not a unit
+        if tokens[index].word in {'INTERVAL', 'END'} or (tokens[index].word in _DATE_PARTS and not is_call):
             break
         index -= 1
     if tokens[index].text in ('-', '+'):
@@ -180,8 +181,12 @@ def _ends_interval(tokens: List[Token]) -> bool:
 
 
 def comment_spans(sql: str) -> List[Tuple[int, int]]:
-    """(start, end) of every SQL comment"""
-    return [(token.start, token.end) for token in tokenize(sql) if token.kind == 'comment']
+    """
+    (start, end) of every SQL comment, `# ...` included. Not exact: `#` is an
+    operator in some warehouses, and a dollar-quoted string can hold `--`.
+    """
+    line_end = [(token.start, (sql + '\n').index('\n', token.start)) for token in tokenize(sql) if token.text == '#']
+    return line_end + [(token.start, token.end) for token in tokenize(sql) if token.kind == 'comment']
 
 
 def position_problem(sql: str, start: int, end: int, branches: List[str]) -> Optional[str]:

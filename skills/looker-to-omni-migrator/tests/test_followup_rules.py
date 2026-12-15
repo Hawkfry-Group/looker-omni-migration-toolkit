@@ -635,6 +635,9 @@ view: reads_back_later { derived_table: { sql: SELECT id FROM ${reads_back.SQL_T
 
 view: comments_back { derived_table: { sql: SELECT id FROM shop.orders /* FROM ${summary.SQL_TABLE_NAME} */ ;; } }
 
+view: hash_comments_back { derived_table: { sql: SELECT id FROM shop.orders # FROM ${summary.SQL_TABLE_NAME}
+  ;; } }
+
 view: mentions_back {
   derived_table: {
     sql: SELECT id FROM shop.orders
@@ -733,6 +736,7 @@ view: summary {
 
     @pytest.mark.parametrize('sql', [
         "SELECT id FROM ${comments_back.SQL_TABLE_NAME}",
+        "SELECT id FROM ${hash_comments_back.SQL_TABLE_NAME} -- ${comments_back.SQL_TABLE_NAME}",
         "SELECT id FROM shop.orders /* FROM ${comments_back.SQL_TABLE_NAME} */"])
     def test_reference_in_a_kept_comment_is_not_a_loop(self, tmp_path, sql):
         result, view, _ = table_view(tmp_path, sql)
