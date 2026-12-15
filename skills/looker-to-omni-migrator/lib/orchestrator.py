@@ -1477,6 +1477,17 @@ class MigrationOrchestrator:
         for fields in (view.dimensions, view.dimension_groups, view.measures):
             blocks.extend(data.get('sql') for data in fields.values())
         return [sql for sql in blocks if isinstance(sql, str)]
+    def _derived_sql(self, view_name: str) -> str:
+        """SQL of the derived table a view reads, its own or inherited; '' when it has none"""
+        view, resolution = self._cached_view(view_name), self._view_resolution(view_name)
+        if view is None:
+            return ''
+        source = view
+        if not (view.derived_table or view.sql_table_name):
+            source = resolution.source if resolution is not None and not resolution.problem else None
+        sql = (source.derived_table or {}).get('sql') if source is not None else None
+        return sql if isinstance(sql, str) else ''
+
 
     def _liquid_usage(self) -> Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]]:
         """
@@ -1486,7 +1497,8 @@ class MigrationOrchestrator:
 
         `form` says how a `type: unquoted` parameter is used at that place:
         'identifier', 'literal' or None (see `unquoted_use_form`). Every view
-        is read with the fields it inherits. Computed once per run.
+        is read with the fields and the derived table it inherits. Computed
+        once per run.
         """
         if self._liquid_usage_cache is None:
             usage: Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]] = {}
@@ -1494,7 +1506,10 @@ class MigrationOrchestrator:
                 view = self._full_view(name)
                 if view is None:
                     continue
-                for sql in self._sql_blocks(view):
+                blocks = self._sql_blocks(view)
+                if not (view.derived_table or view.sql_table_name):
+                    blocks.append(self._derived_sql(name))
+                for sql in blocks:
                     if not has_liquid(sql):
                         continue
                     for item in scan_liquid(sql)[0]:
