@@ -150,6 +150,7 @@ from .looker_parser import (
     ViewSource,
     effective_view,
     load_views,
+    loop_closing_parents,
     own_fields,
     own_filter_fields,
     resolve_view_extends,
@@ -295,6 +296,8 @@ class MigrationOrchestrator:
         self._liquid_usage_cache: Optional[Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]]] = None
         self._field_info_cache: Dict[str, Optional[Tuple[Set[str], TimeGroups]]] = {}
         self._topic_scoped_cache: Dict[str, Dict[str, Set[str]]] = {}
+        self._loop_parents_cache: Optional[Dict[str, List[str]]] = None
+        self._loop_fields_cache: Dict[str, Set[str]] = {}
 
         # Raises ValueError on duplicate grant names
         self.access_grants = load_access_grants(str(looker_repo))
@@ -359,7 +362,10 @@ class MigrationOrchestrator:
             inherited = self._inherited_exposure(inheritance) if inheritance else {}
             # Inherited fields whose Mustache tokens must name this view, not the parent
             retargeted = self._retargeted_fields(declared_view, inheritance, inherited) if inheritance else set()
-            looker_view = effective_view(declared_view, inheritance, also=retargeted) if inheritance else declared_view
+            # Inherited fields that reach this view only through a link left out of `extends:`
+            copied = self._copied_fields(view_name) if inheritance else set()
+            looker_view = (effective_view(declared_view, inheritance, also=retargeted | copied)
+                           if inheritance else declared_view)
             declared_names = set(own_fields(declared_view)) | set(own_filter_fields(declared_view))
             resolved_fields = {name: f for name, f in inheritance.conflicts.items()
                                if name not in declared_names} if inheritance else {}
@@ -389,8 +395,8 @@ class MigrationOrchestrator:
             in_scope_names: Set[str] = set().union(*scope.values())
             # A field rewritten from a parent keeps the visibility the CSV gives it there
             parent_scope: Dict[str, Set[str]] = {}
-            for name in sorted(retargeted):
-                origin = inherited[name].origin
+            for name in sorted(retargeted | copied):
+                origin = inheritance.fields[name].origin
                 if origin not in parent_scope:
                     parent_scope[origin] = {row.get('field') for row in load_and_filter_csv(
                         str(self.csv_path), owner, phase, origin)}
@@ -513,7 +519,7 @@ class MigrationOrchestrator:
                     result.omni_field.tags = [PROVENANCE_TAG]
                     hidden_count += 1
                     report_builder.add_not_converted(name, "Not in CSV scope - added with hidden: true")
-                if name in resolved_fields or name in retargeted:
+                if name in resolved_fields or name in retargeted or name in copied:
                     result.omni_field.tags = list(result.omni_field.tags) + [RESOLVED_FROM_EXTENDS_TAG]
 
                 target = omni_measures if kind == 'measure' else omni_dimensions
@@ -605,8 +611,8 @@ class MigrationOrchestrator:
                 view_kwargs['template'] = True
             else:
                 view_kwargs['schema'] = schema
-            if inheritance:
-                view_kwargs['extends'] = list(inheritance.parents)
+            if inheritance and self._omni_parents(inheritance):
+                view_kwargs['extends'] = self._omni_parents(inheritance)
 
             view = OmniView(**view_kwargs)
             print(f"      ✓ Schema: {schema or '(none, template view)'}")
@@ -844,6 +850,65 @@ class MigrationOrchestrator:
             self._full_view_cache[view_name] = view
         return self._full_view_cache[view_name]
 
+    def _loop_parents(self) -> Dict[str, List[str]]:
+        """
+        {view: parents left out of its Omni `extends:`} because the link
+        closes a loop (see `loop_closing_parents`)
+
+        The main view of a loop keeps all its links: the one with a table or
+        derived table of its own, then the one an explore uses.
+        """
+        if self._loop_parents_cache is None:
+            definitions = self._load_views()[0]
+
+            def rank(name: str) -> Tuple[bool, bool, str]:
+                view = definitions[name][0]
+                return (not (view.sql_table_name or view.derived_table),
+                        name not in self._views_used_by_explores(), name)
+
+            self._loop_parents_cache = loop_closing_parents(definitions, rank)
+        return self._loop_parents_cache
+
+    def _omni_parents(self, resolution: ViewExtendsResolution) -> List[str]:
+        """The parents written in the Omni view's `extends:`, in Looker order"""
+        left_out = self._loop_parents().get(resolution.view_name, [])
+        return [parent for parent in resolution.parents if parent not in left_out]
+
+    def _loop_fields(self, view_name: str) -> Set[str]:
+        """
+        Fields the view inherits in Looker that no link written in its Omni
+        `extends:` brings: they come through a link that closes a loop, in
+        this view or in a template it extends. Empty for a view with no loop
+        in its chain. Read from the LookML alone.
+        """
+        if view_name not in self._loop_fields_cache:
+            resolution = self._view_resolution(view_name)
+            missing: Set[str] = set()
+            if resolution is not None and not resolution.problem:
+                missing = set(resolution.fields) - self._declared_names(view_name)
+                for parent in self._omni_parents(resolution):
+                    chain = self._view_resolution(parent)
+                    supplied = self._declared_names(parent) | set(chain.fields if chain is not None else ())
+                    missing -= supplied - (self._loop_fields(parent) - self._copied_fields(parent))
+            self._loop_fields_cache[view_name] = missing
+        return self._loop_fields_cache[view_name]
+
+    def _declared_names(self, view_name: str) -> Set[str]:
+        """Names of the fields, parameters and filter-only fields the view itself declares"""
+        view = self._cached_view(view_name)
+        return set() if view is None else set(own_fields(view)) | set(own_filter_fields(view))
+
+    def _copied_fields(self, view_name: str) -> Set[str]:
+        """
+        The `_loop_fields` the view writes itself, so that it is complete in
+        Omni. A template needs none of them: it is never queried, and the
+        view that extends it supplies them.
+        """
+        through_loop = self._loop_fields(view_name)
+        if not through_loop or self._view_template_decision(self._cached_view(view_name))[0]:
+            return set()
+        return through_loop
+
     @staticmethod
     def _field_kinds(looker_view: LookerView) -> Dict[str, Dict[str, Dict]]:
         return {
@@ -925,12 +990,43 @@ class MigrationOrchestrator:
         The fields a view receives through a resolved `extends:` chain, as
         Omni sees them: for a name several parents supply, the first parent
         in the list wins.
+
+        A template of a loop also refers to fields of the main view that its
+        Omni `extends:` does not name (`_loop_fields`). The main view supplies
+        them when it extends the template, so they count as inherited.
         """
         inherited: Dict[str, ExposedField] = {}
-        for parent in resolution.parents:
+        for parent in self._omni_parents(resolution):
             for name, exposed in self._exposed_fields(parent).items():
                 inherited.setdefault(name, exposed)
+        supplied_later = self._loop_fields(resolution.view_name) - self._copied_fields(resolution.view_name)
+        if supplied_later:
+            # Judged on the view as Looker sees it, all its fields together:
+            # going through the parent would lead back here
+            full = self._full_view(resolution.view_name)
+            _, results, blocked = self._convert_view_fields(full, {}, {}, phase=0, verified=True)
+            topic_scoped = self._topic_scoped_fields(resolution.view_name)
+            types = self._field_types(full)
+            for name in supplied_later & set(results):
+                kind, result = results[name]
+                inherited[name] = ExposedField(
+                    kind=kind,
+                    looker_type=types.get(name, 'string'),
+                    origin=resolution.fields[name].origin,
+                    reason=self._unwritten_reason(name, result, blocked, topic_scoped)
+                )
         return inherited
+
+    def _unwritten_reason(self, name: str, result: ConversionResult, blocked: Dict[str, str],
+                          topic_scoped: Dict[str, Set[str]]) -> Optional[str]:
+        """Why a converted field is not in the Omni view file; None when it is"""
+        if name in topic_scoped:
+            return self._topic_scoped_reason(topic_scoped[name])
+        if name in blocked:
+            return blocked[name]
+        if not result.omni_field:
+            return '; '.join(result.warnings) or 'not convertible'
+        return None
 
     def _exposed_fields(self, view_name: str) -> Dict[str, ExposedField]:
         """
@@ -940,7 +1036,7 @@ class MigrationOrchestrator:
         Each field is judged in the view that defines it, with the rules its
         own migration applies, so a field that view cannot migrate is known
         to be missing (with the reason) wherever it is referenced. Computed
-        once per view and run; a resolved chain has no cycle.
+        once per view and run; the links followed have no loop.
         """
         if view_name in self._exposed_cache:
             return self._exposed_cache[view_name]
@@ -952,20 +1048,16 @@ class MigrationOrchestrator:
         inheritance = resolution if resolution is not None and not resolution.problem else None
         inherited = self._inherited_exposure(inheritance) if inheritance else {}
         retargeted = self._retargeted_fields(view, inheritance, inherited) if inheritance else set()
-        effective = effective_view(view, inheritance, also=retargeted) if inheritance else view
+        copied = self._copied_fields(view_name) if inheritance else set()
+        effective = effective_view(view, inheritance, also=retargeted | copied) if inheritance else view
         _, results, blocked = self._convert_view_fields(effective, inherited, {}, phase=0, verified=True)
 
         types = self._field_types(effective)
-        exposed = dict(inherited)
+        not_here = self._loop_fields(view_name) if inheritance else set()
+        exposed = {name: field for name, field in inherited.items() if name not in not_here}
         topic_scoped = self._topic_scoped_fields(view_name)
         for name, (kind, result) in results.items():
-            reason = None
-            if name in topic_scoped:
-                reason = self._topic_scoped_reason(topic_scoped[name])
-            elif name in blocked:
-                reason = blocked[name]
-            elif not result.omni_field:
-                reason = '; '.join(result.warnings) or 'not convertible'
+            reason = self._unwritten_reason(name, result, blocked, topic_scoped)
             exposed[name] = ExposedField(
                 kind=kind,
                 looker_type=types.get(name, 'string'),
@@ -1283,8 +1375,8 @@ class MigrationOrchestrator:
         if resolution is None or resolution.problem or field_name not in resolution.fields:
             return view_name
         inherited = resolution.fields[field_name]
-        # Parents that disagree: the view writes the definition Looker uses itself
-        return view_name if inherited.conflict else inherited.origin
+        # Parents that disagree, or a link left out of a loop: the view writes the field itself
+        return view_name if inherited.conflict or field_name in self._copied_fields(view_name) else inherited.origin
 
     def _filter_omni_type(self, origin: str, field_name: str, looker_type: str) -> Tuple[str, Optional[str]]:
         """
@@ -1362,9 +1454,10 @@ class MigrationOrchestrator:
         keeps the Looker meaning.
         """
         own = own_fields(declared_view)
+        through_loop = self._loop_fields(declared_view.view_name)
         names: Set[str] = set()
         for name, field_data in resolution.fields.items():
-            if name in own or field_data.conflict or field_data.kind in FILTER_KINDS:
+            if name in own or field_data.conflict or field_data.kind in FILTER_KINDS or name in through_loop:
                 continue
             exposed = inherited.get(name)
             if exposed is None or exposed.reason is not None:
@@ -1807,12 +1900,15 @@ class MigrationOrchestrator:
         issues: List[str]
     ):
         """Report a resolved `extends:` chain and what it brings that is not carried"""
-        parents = ', '.join(resolution.parents)
+        parents = self._omni_parents(resolution)
+        through_loop = self._loop_fields(looker_view.view_name)
         origins: Dict[str, List[str]] = {}
         for name, inherited in sorted(resolution.fields.items()):
-            origins.setdefault(inherited.origin, []).append(name)
+            if name not in through_loop:
+                origins.setdefault(inherited.origin, []).append(name)
         details = [
-            f"`extends: [{parents}]` written to the view (same order as Looker).",
+            f"`extends: [{', '.join(parents)}]` written to the view (same order as Looker)." if parents
+            else "`extends:` not written: every parent is part of a loop (see Circular extends).",
             f"Views in the chain: {', '.join(resolution.ancestors)}.",
             "Inherited fields are defined in the parent views and are not copied here: "
             + ('; '.join(f"from `{origin}`: {', '.join(names)}" for origin, names in origins.items()) or '(none)')
@@ -1825,6 +1921,28 @@ class MigrationOrchestrator:
             action_required=f"Migrate the views in the chain too ({', '.join(resolution.ancestors)}): `extends:` "
                             f"needs a view of each name in the Omni model."
         )
+        left_out = self._loop_parents().get(looker_view.view_name, [])
+        if left_out or through_loop:
+            copied = self._copied_fields(looker_view.view_name)
+            names = ', '.join(sorted(through_loop)) or '(none)'
+            lines = []
+            if left_out:
+                lines.append(
+                    f"The link to {', '.join(f'`{name}`' for name in left_out)} is not written: that view extends "
+                    f"this one, and Omni reports a circular view extension. Looker accepts the loop."
+                )
+            if copied:
+                lines.append(f"The fields that come through the loop were written into this view, tagged "
+                             f"`{RESOLVED_FROM_EXTENDS_TAG}`: {names}.")
+            elif through_loop:
+                lines.append(f"This view is a template, so the fields that come through the loop are not copied "
+                             f"here. The view that extends it supplies them: {names}.")
+            report_builder.add_advanced_feature(
+                feature="Circular extends",
+                status="CONVERTED, REVIEW",
+                details='\n'.join(lines),
+                action_required="Compare the field list of the main view with Looker."
+            )
 
         refinements = self._load_views()[1]
         for ancestor in resolution.ancestors:

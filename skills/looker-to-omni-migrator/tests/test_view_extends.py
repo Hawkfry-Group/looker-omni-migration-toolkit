@@ -115,9 +115,6 @@ class TestResolveViewExtends:
 
     @pytest.mark.parametrize("lkml, reason", [
         ("view: child { extends: [missing_parent] }", "`missing_parent` was not found"),
-        ("view: child { extends: [loop_a] }\nview: loop_a { extends: [loop_b] }\nview: loop_b { extends: [loop_a] }",
-         "circular extends"),
-        ("view: child { extends: [child] }", "circular extends"),
         ("view: other { measure: status { type: count } }\nview: child { extends: [base_entity, other] }",
          "`status` is a dimension"),
     ])
@@ -348,9 +345,6 @@ class TestViewExtends:
     @pytest.mark.parametrize("child, reason", [
         ("view: orders { extends: [base_entity, missing_parent] sql_table_name: shop.orders ;; "
          "dimension: region {} dimension: uses_status { sql: ${status} ;; } }", "missing_parent"),
-        ("view: orders { extends: [loop_a] sql_table_name: shop.orders ;; dimension: region {} "
-         "dimension: uses_status { sql: ${status} ;; } }\n"
-         "view: loop_a { extends: [loop_b] dimension: status {} }\nview: loop_b { extends: [loop_a] }", "circular"),
     ])
     def test_unresolved_parent_keeps_the_report_item(self, tmp_path, child, reason):
         repo = make_repo(tmp_path, child)

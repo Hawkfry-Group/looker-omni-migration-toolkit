@@ -128,6 +128,7 @@ extends: [base_entity, audit_fields]
 
 - `template: true` marks a view that only exists to be extended. It has no `schema` and no source (`table_name`, `sql`, `query`).
 - `extends:` is a list. The extending view inherits the fields of the listed views and overrides them with its own.
+- Two views cannot extend each other: validation reports "Circular view extension detected". The migrator leaves out the link that closes the loop. A template view may refer to fields it does not have, as long as the view that extends it supplies them (checked on a live instance).
 - When two views in `extends:` define the same field, Omni uses the FIRST one in the list. Looker uses the last. The migrator keeps the Looker order and writes any field the parents disagree on into the extending view, tagged `resolved_from_extends`.
 - A field of the extending view may reference an inherited field with `${field}`.
 
