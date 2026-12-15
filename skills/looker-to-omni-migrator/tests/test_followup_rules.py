@@ -627,6 +627,16 @@ view: order_totals { derived_table: { sql: SELECT * FROM ${order_facts.SQL_TABLE
 
 view: store_facts { derived_table: { sql: SELECT id FROM retail.stores ;; } }
 
+view: reads_back { derived_table: { sql: SELECT id FROM ${summary.SQL_TABLE_NAME} ;; } }
+
+view: reads_back_child { extends: [reads_back] }
+
+view: reads_back_later { derived_table: { sql: SELECT id FROM ${reads_back.SQL_TABLE_NAME} ;; } }
+
+view: loop_a { derived_table: { sql: SELECT id FROM ${loop_b.SQL_TABLE_NAME} ;; } }
+
+view: loop_b { derived_table: { sql: SELECT id FROM ${loop_a.SQL_TABLE_NAME} ;; } }
+
 view: regional { sql_table_name: shop.{{ _user_attributes['region'] }}_orders ;; }
 
 view: constant_table { sql_table_name: "@{schema}.orders" ;; }
@@ -699,6 +709,17 @@ view: summary {
         assert ' '.join(view['sql'].split()) == f"SELECT f.id FROM ${{{name}}} f JOIN shop.orders o ON f.id = o.id"
         assert "Derived Tables Read By This One" in report and f"Migrate these views too ({name})" in report
         assert not any("not converted automatically" in issue for issue in result.issues)
+
+    @pytest.mark.parametrize('name', ["reads_back", "reads_back_child", "reads_back_later"])
+    def test_derived_tables_that_read_each_other_are_blocked(self, tmp_path, name):
+        result, _, _ = table_view(tmp_path, f"SELECT id FROM ${{{name}.SQL_TABLE_NAME}}", expect_success=False)
+        assert not result.success and "reads this view back" in result.error_message
+        assert not (tmp_path / "out").exists()
+
+    def test_loop_between_the_derived_tables_a_view_reads_is_reported(self, tmp_path):
+        result, view, _ = table_view(tmp_path, "SELECT id FROM ${loop_a.SQL_TABLE_NAME}")
+        assert "${loop_a}" in view['sql']
+        assert any("loop_a" in issue and "reads this view back" in issue for issue in result.issues)
 
     def test_schema_comes_from_the_inner_derived_table(self, tmp_path):
         _, view, _ = table_view(tmp_path, "SELECT s.id FROM ${store_facts.SQL_TABLE_NAME} s")

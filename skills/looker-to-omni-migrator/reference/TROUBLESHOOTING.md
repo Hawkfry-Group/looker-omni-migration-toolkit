@@ -80,7 +80,7 @@ A `sql_table_name` with Liquid, `${other_view.SQL_TABLE_NAME}`, more than three 
 
 ### SQL_TABLE_NAME cannot be substituted
 
-In derived table SQL, `${view.SQL_TABLE_NAME}` is replaced when `view` has a literal `sql_table_name` (by the table name) or is itself a derived table (by `${view}`). The error names the case that blocked it: the view is a template, reads itself, was not found under `--looker-repo`, is defined more than once, has a templated table name, has no `sql_table_name`, or has refinements. Write the table (or the inlined SQL) into the derived table by hand.
+In derived table SQL, `${view.SQL_TABLE_NAME}` is replaced when `view` has a literal `sql_table_name` (by the table name) or is itself a derived table (by `${view}`). The error names the case that blocked it: the view is a template, reads itself (directly or through other derived tables), was not found under `--looker-repo`, is defined more than once, has a templated table name, has no `sql_table_name`, or has refinements. Write the table (or the inlined SQL) into the derived table by hand.
 
 ### Native derived table not supported
 

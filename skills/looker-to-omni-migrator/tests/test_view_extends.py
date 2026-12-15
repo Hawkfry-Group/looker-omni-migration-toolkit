@@ -369,6 +369,36 @@ class TestViewExtends:
         migrate(tmp_path, repo, "orders", [("picked", "dimension")])
         assert output(tmp_path, "orders")[0]["dimensions"]["picked"]["sql"] == "{{ filters.orders.pick.value }}"
 
+    def test_redeclared_parameter_is_typed_by_the_derived_table_the_view_inherits(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: summary_base {
+              parameter: source { type: unquoted allowed_value: { value: "orders" } }
+              derived_table: { sql: SELECT id FROM {% parameter source %} ;; }
+            }
+            view: summary { extends: [summary_base]
+              parameter: source { default_value: "orders" }
+              dimension: id { primary_key: yes } }
+        """)
+        result, _ = migrate(tmp_path, repo, "summary", [("id", "dimension")])
+        assert result.success, result.error_message
+        view = load_yaml(tmp_path / "out" / "views" / "summary.query.view")
+        assert view["filters"]["source"]["type"] == "column"
+        assert "{{ filters.summary.source.value }}" in view["sql"]
+
+    def test_conflict_report_says_tagged_only_for_fields_that_have_tags(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: left { parameter: pick { type: string label: "Left" } dimension: tier { sql: 'l' ;; } }
+            view: right { parameter: pick { type: string label: "Right" } dimension: tier { sql: 'r' ;; } }
+            view: orders { extends: [left, right] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "orders", [("tier", "dimension")])
+        view, report = output(tmp_path, "orders")
+        assert view["filters"]["pick"]["label"] == "Right"
+        lines = {name: next(line for line in report.splitlines() if f"{name} (" in line and "defined differently" in line)
+                 for name in ("pick", "tier")}
+        assert "resolved_from_extends" in lines["tier"]
+        assert "Written into this view with the Looker definition." in lines["pick"]
+
     @pytest.mark.parametrize("listed, hidden", [("left", True), ("middle", False)])
     def test_rewritten_field_has_the_visibility_of_the_parent_that_writes_it(self, tmp_path, listed, hidden):
         repo = make_repo(tmp_path, """

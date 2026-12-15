@@ -304,7 +304,6 @@ class MigrationOrchestrator:
         self._topic_scoped_cache: Dict[str, Dict[str, Set[str]]] = {}
         self._loop_parents_cache: Optional[Dict[str, List[str]]] = None
         self._loop_fields_cache: Dict[str, Set[str]] = {}
-        self._source_stack: List[str] = []  # derived tables whose source is being checked
 
         # Raises ValueError on duplicate grant names
         self.access_grants = load_access_grants(str(looker_repo))
@@ -1477,6 +1476,7 @@ class MigrationOrchestrator:
         for fields in (view.dimensions, view.dimension_groups, view.measures):
             blocks.extend(data.get('sql') for data in fields.values())
         return [sql for sql in blocks if isinstance(sql, str)]
+
     def _derived_sql(self, view_name: str) -> str:
         """SQL of the derived table a view reads, its own or inherited; '' when it has none"""
         view, resolution = self._cached_view(view_name), self._view_resolution(view_name)
@@ -1487,7 +1487,6 @@ class MigrationOrchestrator:
             source = resolution.source if resolution is not None and not resolution.problem else None
         sql = (source.derived_table or {}).get('sql') if source is not None else None
         return sql if isinstance(sql, str) else ''
-
 
     def _liquid_usage(self) -> Dict[Tuple[str, str], List[Tuple[str, Optional[str]]]]:
         """
@@ -3712,6 +3711,10 @@ class MigrationOrchestrator:
             name = match.group(1)
             reference = f"${{{name}.SQL_TABLE_NAME}}"
             if name != current_view and self._is_query_view(name):
+                if current_view in self._derived_tables_read_by(name):
+                    problems.append(f"`{reference}`: view `{name}` reads this view back, directly or through other "
+                                    f"derived tables")
+                    return match.group(0)
                 if name not in nested:
                     nested.append(name)
                 return f"${{{name}}}"
@@ -3769,13 +3772,21 @@ class MigrationOrchestrator:
             )
         return schema
 
+    def _derived_tables_read_by(self, view_name: str) -> Set[str]:
+        """Every view the derived table of `view_name` reads through SQL_TABLE_NAME, at any depth"""
+        found: Set[str] = set()
+        queue = [view_name]
+        while queue:
+            for name in _SQL_TABLE_NAME_RE.findall(self._derived_sql(queue.pop())):
+                if name not in found:
+                    found.add(name)
+                    queue.append(name)
+        return found
+
     def _nested_source(self, view_name: str) -> Tuple[Optional[str], Optional[str]]:
         """(schema, None) when the source of a derived table converts, else (None, reason)"""
-        if view_name in self._source_stack:
-            return None, "it reads itself through another derived table"
         resolution = self._view_resolution(view_name)
         source = resolution.source if resolution is not None and not resolution.problem else None
-        self._source_stack.append(view_name)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 schema, _ = self._determine_view_source(
@@ -3785,8 +3796,6 @@ class MigrationOrchestrator:
             return schema, None
         except ValueError as e:
             return None, str(e).replace(f"{MANUAL}: ", '').replace(". Migrate this view manually", '')
-        finally:
-            self._source_stack.pop()
 
     def _clean_sql_for_omni(self, sql: str) -> str:
         """Remove `${TABLE}.` prefixes from derived table SQL"""
