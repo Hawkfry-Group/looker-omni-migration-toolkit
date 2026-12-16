@@ -165,6 +165,79 @@ class TestRequiredDefaultFilters:
         _, topic, _ = migrate(tmp_path, repo)
         assert topic["default_filters"] == {field: {**expected, "required": True}}
 
+    @pytest.mark.parametrize("expression", ["yes", "Yes", "true", "True"])
+    def test_yes_on_a_yesno_field(self, tmp_path, expression):
+        repo = make_repo(tmp_path, always_filter_explore(f'orders.is_gift: "{expression}"'))
+        _, topic, report = migrate(tmp_path, repo)
+        assert topic["default_filters"] == {"orders.is_gift": {"is": True, "required": True}}
+        assert "always_filter (NOT carried)" not in report
+
+    def test_field_without_a_view_is_the_base_view(self, tmp_path):
+        repo = make_repo(tmp_path, always_filter_explore('created_date: "7 days ago for 7 days", status: "complete"'))
+        _, topic, _ = migrate(tmp_path, repo)
+        assert topic["default_filters"] == {
+            "orders.created": {"time_for_duration": ["7 complete days ago", "7 days"], "required": True},
+            "orders.status": {"is": "complete", "required": True},
+        }
+
+    def test_field_without_a_view_on_an_aliased_base(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: customers {
+              from: users
+              always_filter: { filters: [country: "Portugal"] }
+            }
+        """)
+        _, topic, _ = migrate(tmp_path, repo, "customers")
+        assert topic["default_filters"] == {"customers.country": {"is": "Portugal", "required": True}}
+
+    def test_filter_only_date_field(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: cohorts {
+              always_filter: { filters: [cohorts.signup_window: "14 days ago for 14 days"] }
+            }
+        """, extra_files={"cohorts.view.lkml": """
+            view: cohorts {
+              derived_table: {
+                sql: SELECT id FROM shop.orders WHERE {% condition signup_window %} created_at {% endcondition %} ;;
+              }
+              filter: signup_window { type: date }
+              dimension: id { primary_key: yes type: number sql: ${TABLE}.id ;; }
+            }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "cohorts")
+        assert topic["default_filters"] == {
+            "cohorts.signup_window": {"time_for_duration": ["14 complete days ago", "14 days"], "required": True}
+        }
+        assert "always_filter (NOT carried)" not in report
+
+    @pytest.mark.parametrize("fields, looker_filter, key", [
+        ("orders.id, orders.status", 'orders.created_date: "7 days ago for 7 days"', "orders.created"),
+        ("ALL_FIELDS*, -orders.status", 'orders.status: "complete"', "orders.status"),
+    ])
+    def test_filter_field_stays_in_a_restricted_topic(self, tmp_path, fields, looker_filter, key):
+        # Omni rejects a default filter on a field its `fields:` list leaves out
+        repo = make_repo(tmp_path, f"""
+            explore: orders {{
+              fields: [{fields}]
+              always_filter: {{ filters: [{looker_filter}] }}
+            }}
+        """)
+        _, topic, report = migrate(tmp_path, repo)
+        assert key in topic["default_filters"]
+        assert key in topic["fields"] and f"-{key}" not in topic["fields"]
+        assert "Filter fields added to the topic `fields:`" in report
+
+    def test_filter_field_already_listed_is_not_repeated(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: orders {
+              fields: [orders.id, orders.status]
+              always_filter: { filters: [orders.status: "complete"] }
+            }
+        """)
+        _, topic, report = migrate(tmp_path, repo)
+        assert topic["fields"].count("orders.status") == 1
+        assert "Filter fields added" not in report
+
     def test_several_filters_and_yaml_shape(self, tmp_path):
         repo = make_repo(tmp_path, always_filter_explore(
             'orders.created_date: "7 days ago for 7 days", orders.status: "complete,shipped"'))
@@ -240,10 +313,11 @@ class TestUntranslatableAlwaysFilter:
         ("orders.priority", ">5", "outside the forms"),
         ("orders.priority", "1,2", "outside the forms"),
         ("orders.priority", "high", "outside the forms"),
-        ("orders.is_gift", "yes", "type `yesno`"),
+        ("orders.is_gift", "no", "NULL"),
+        ("orders.is_gift", "maybe", "outside the forms"),
         ("orders.count", ">0", "measure"),
         ("orders.nope", "x", "not defined"),
-        ("status", "complete", "view-qualified"),
+        ("nope", "complete", "not defined"),
         ("products.category", "Jeans", "not part of the explore"),
         ("missing_view.category", "Jeans", "not part of the explore"),
     ])
@@ -256,6 +330,188 @@ class TestUntranslatableAlwaysFilter:
         assert reason in section, section
         assert "always_filter (carried)" not in report
         assert any(i.startswith("always_filter (NOT carried)") for i in result.issues)
+
+    @pytest.mark.parametrize("field, view_code, reason", [
+        ("period", "filter: period { type: date sql: {% condition period %} ${TABLE}.at {% endcondition %} ;; }",
+         "condition in `sql:`"),
+        ("made_date", "dimension_group: made { type: time datatype: epoch timeframes: [date] sql: ${TABLE}.made ;; }",
+         "not in the Omni view"),
+    ])
+    def test_field_the_view_migration_leaves_out(self, tmp_path, field, view_code, reason):
+        repo = make_repo(tmp_path, f"""
+            explore: visits {{
+              fields: [visits.id, visits.{field}]
+              always_filter: {{ filters: [{field}: "last month"] }}
+            }}
+        """, extra_files={"visits.view.lkml":
+                          "view: visits { dimension: id { primary_key: yes type: number } " + view_code + " }"})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert not [name for name in topic["fields"] if "made" in name or "period" in name]
+        assert reason in item(report, "always_filter (NOT carried)")
+
+    def test_filter_only_field_named_like_a_timeframe(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [made_period: "last month"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: id { primary_key: yes type: number }
+              dimension_group: made { type: time timeframes: [date] sql: ${TABLE}.made_at ;; }
+              filter: made_period { type: date }
+            }
+        """})
+        _, topic, _ = migrate(tmp_path, repo, "visits")
+        assert topic["default_filters"] == {"visits.made_period": {"is": "last month", "required": True}}
+
+    def test_filter_of_the_parent_explore_stays_and_is_reported(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: base {
+              extension: required
+              view_name: orders
+              always_filter: { filters: [orders.is_gift: "Yes"] }
+            }
+            explore: gifts { extends: [base] always_filter: { filters: [orders.is_gift: "No"] } }
+        """)
+        _, _, report = migrate(tmp_path, repo, "gifts")
+        section = item(report, "always_filter (NOT carried)")
+        assert "extends `base`" in section and "stays active" in section
+
+    def test_topic_scoped_field_whose_join_is_skipped(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              join: buyer { from: users foreign_key: uid }
+              fields: [visits.uid]
+              always_filter: { filters: [city: "Bath"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: uid { type: number } dimension: city { sql: ${buyer.country} ;; } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "visits.city" not in topic["fields"]
+        assert "buyer" in item(report, "always_filter (NOT carried)")
+
+    def test_field_that_depends_on_a_topic_scoped_one(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              join: buyer { from: users relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }
+              always_filter: { filters: [day: "last month"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: uid { type: number }
+              dimension_group: joined { type: time timeframes: [date] sql: ${buyer.country} ;; }
+              dimension: day { type: date sql: ${joined_date} ;; }
+            }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "topic-scoped" in item(report, "always_filter (NOT carried)")
+
+    def test_filter_only_field_of_a_type_the_view_migration_rejects(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [visits.period: "last month"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: id { primary_key: yes type: number } filter: period { type: time } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "filter-only field type `time`" in item(report, "always_filter (NOT carried)")
+
+    def test_filter_of_a_grandparent_is_reported(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: base { view_name: orders always_filter: { filters: [orders.is_gift: "yes"] } }
+            explore: regular { extends: [base] always_filter: { filters: [orders.is_gift: "no"] } }
+            explore: regular_ids { extends: [regular] fields: [orders.id] }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "regular_ids")
+        section = item(report, "always_filter (NOT carried)")
+        assert "extends `regular`" in section and "`fields:` list" in section
+        assert topic["fields"] == ["-all_views.*", "orders.id", "-tag:table_key"]
+
+    @pytest.mark.parametrize("join, view_code, reason", [
+        # written neither in the view nor in the topic: Omni has no `year` timeframe reference
+        ("join: buyer { from: people relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }",
+         "dimension: shown { type: yesno sql: ${buyer.made_year} = 2025 ;; }", "`visits.shown`"),
+        # the view it reads is not joined
+        ("join: people { foreign_key: uid }",
+         "dimension: shown { type: yesno sql: ${people.country} = 'US' ;; }", "`people`"),
+        # two levels above a field that is not in the view
+        ("join: buyer { from: people relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }",
+         "dimension_group: signup { type: time timeframes: [date] sql: ${buyer.made_raw} ;; } "
+         "dimension: signup_day { type: date sql: ${signup_date} ;; } "
+         "dimension: shown { type: yesno sql: ${signup_day} = CURRENT_DATE ;; }", "`visits.signup_day`"),
+    ])
+    def test_field_that_cannot_work_in_the_topic(self, tmp_path, join, view_code, reason):
+        repo = make_repo(tmp_path, "explore: visits { " + join +
+                         ' always_filter: { filters: [visits.shown: "yes"] } }', extra_files={
+                             "visits.view.lkml": "view: visits { dimension: uid { type: number } " + view_code + " }",
+                             "people.view.lkml": "view: people { dimension: id { primary_key: yes type: number } "
+                                                 "dimension: country {} dimension_group: made { type: time "
+                                                 "timeframes: [raw, year] sql: ${TABLE}.made_at ;; } }"})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert reason in item(report, "always_filter (NOT carried)")
+
+    @pytest.mark.parametrize("explore, warned", [
+        ("explore: sales { from: visits always_filter: { filters: [sales.period: \"last month\"] } }", True),
+        ("view: old_visits { extends: [visits] } "
+         "explore: sales { from: old_visits always_filter: { filters: [sales.period: \"last month\"] } }", True),
+        ("explore: sales { view_name: visits always_filter: { filters: [visits.period: \"last month\"] } }", False),
+    ])
+    def test_default_that_does_not_reach_the_derived_table(self, tmp_path, explore, warned):
+        # Checked on a live instance: the SQL of an aliased query view gets a picked value, not the topic default
+        repo = make_repo(tmp_path, explore, extra_files={"visits.view.lkml": """
+            view: visits {
+              derived_table: {
+                sql: SELECT id FROM shop.visits WHERE {% condition period %} made_at {% endcondition %} ;;
+              }
+              filter: period { type: date }
+              dimension: id { primary_key: yes type: number }
+            }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "sales")
+        assert len(topic["default_filters"]) == 1
+        title = "Default values that do not reach a derived table"
+        assert (title in report) is warned
+        if warned:
+            assert "last month" in item(report, title)
+
+    def test_reference_in_a_removed_comment_does_not_count(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [visits.segment: "retail"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: id { primary_key: yes type: number }
+              dimension: band { type: tier tiers: [0, 100] sql: ${TABLE}.amount ;; }
+              dimension: segment {
+                sql: ${TABLE}.seg /* {% if band._is_filtered %} || ${band} {% endif %} */ ;;
+              }
+            }
+        """})
+        _, topic, _ = migrate(tmp_path, repo, "visits")
+        assert topic["default_filters"] == {"visits.segment": {"is": "retail", "required": True}}
+
+    def test_no_parent_filter_note_when_inheritance_fails(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: orders { extends: [missing] always_filter: { filters: [orders.is_gift: "no"] } }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "orders")
+        assert "extends" not in topic
+        assert "stays active" not in report
+
+    def test_filter_only_field_added_is_not_reported_as_left_out(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              fields: [visits.id, visits.period]
+              always_filter: { filters: [visits.period: "last month"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: id { type: number } filter: period { type: date } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "visits.period" in topic["fields"]
+        assert "It was left out of the topic `fields:` list" not in report
 
     def test_filter_on_skipped_join_not_written(self, tmp_path):
         repo = make_repo(tmp_path, always_filter_explore('users.country: "Portugal"', """
@@ -791,3 +1047,58 @@ class TestTemplateTopics:
         assert base.extension_required is True
         assert base.view_name == "orders"
         assert base.hidden is True and base.hidden_explicit is True
+
+
+# ----------------------------------------------------------------------
+# A column without its view in sql_on: Omni refuses the join
+# ----------------------------------------------------------------------
+
+class TestUnscopedColumnInJoin:
+    def join(self, condition):
+        return f"""
+          join: users {{
+            relationship: many_to_one
+            sql_on: ${{orders.user_id}} = ${{users.id}} {condition} ;;
+          }}
+        """
+
+    @pytest.mark.parametrize("condition, column", [
+        ("AND is_active = TRUE", "is_active"),
+        ("and (deleted_at IS NULL)", "deleted_at"),
+        ("AND region IN ('a', 'b')", "region"),
+        ("AND 5 < score", "score"),
+        ("AND is_active", "is_active"),
+        ("AND NOT is_active", "is_active"),
+        ("AND (is_active OR ${users.id} = 1)", "is_active"),
+    ])
+    def test_is_reported(self, tmp_path, condition, column):
+        repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
+        result, topic, report = migrate(tmp_path, repo)
+        assert topic["relationships"]  # still written
+        assert f"`{column}`" in item(report, "Join users: column without a view")
+        assert any("column without a view" in issue for issue in result.issues)
+
+    @pytest.mark.parametrize("condition", [
+        "", "AND ${users.active} = TRUE", "AND users.active = TRUE", "AND ${users.region} = 'is_active = 1'",
+        "AND DATE(${users.created_raw}) = CURRENT_DATE -- region = 1", "AND ${users.active} IS NOT NULL",
+        "AND NOT ${users.active}", "AND ${users.name} = CURRENT_USER", "AND ${orders.id} BETWEEN 1 AND 5",
+        "AND users.active", "AND NOT users.active", "AND COALESCE(users.active, TRUE)", "AND TRUE",
+        "AND EXISTS (SELECT 1)", "AND DATE_TRUNC(${orders.id}, WEEK(MONDAY)) = ${users.id}", "AND ${orders.id} = CAST(${users.id} AS INT)",
+    ])
+    def test_scoped_conditions_are_not(self, tmp_path, condition):
+        repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
+        _, _, report = migrate(tmp_path, repo)
+        assert "column without a view" not in report
+
+
+def test_commented_liquid_on_a_plain_column_in_an_extended_view(tmp_path):
+    repo = make_repo(tmp_path, "explore: sales { from: visits }", extra_files={"visits.view.lkml": """
+        view: visits {
+          sql_table_name: shop.visits ;;
+          parameter: rate { type: number default_value: "1" }
+          dimension: base_amount { hidden: yes type: number sql: ${TABLE}.amount ;; }
+          dimension: amount { type: number sql: ${TABLE}.amount /* * {% parameter rate %} */ ;; }
+        }
+        view: old_visits { extends: [visits] }
+    """})
+    migrate(tmp_path, repo, "sales")

@@ -817,3 +817,124 @@ class TestParsedOnce:
         # A filter on an inherited field of another view uses that field's type
         other = load_yaml(tmp_path / "out" / "views" / "other.view.yaml")
         assert other["measures"]["n"]["filters"] == {"orders.status": {"is": "complete"}}
+
+
+# ----------------------------------------------------------------------
+# `${TABLE}.column` in a view that other views extend
+# ----------------------------------------------------------------------
+
+class TestColumnInAnExtendedView:
+    """
+    Looker reads `${TABLE}.code` from the table whatever a child does to the
+    `code` dimension. `${code}` would follow the child's definition instead.
+    """
+    PARENT = """
+        view: order_base {
+          dimension: code { type: string sql: ${TABLE}.code ;; }
+          dimension: status { type: string sql: ${TABLE}.status ;; }
+          dimension: pair { type: string sql: ${TABLE}.code || '-' || ${TABLE}.status ;; }
+          dimension: follows { type: string sql: ${code} || '!' ;; }
+          measure: pairs { type: count_distinct sql: ${TABLE}.code ;; }
+        }
+    """
+    ROWS = [(name, "dimension") for name in ("code", "status", "pair", "follows")] + [("pairs", "measure")]
+
+    def convert(self, tmp_path, *children):
+        repo = make_repo(tmp_path, self.PARENT, *children)
+        result, _ = migrate(tmp_path, repo, "order_base", self.ROWS)
+        assert result.success, result.error_message
+        return output(tmp_path, "order_base")[0]
+
+    def test_field_is_used_in_a_view_nothing_extends(self, tmp_path):
+        assert self.convert(tmp_path)["dimensions"]["pair"]["sql"] == "${code} || '-' || ${status}"
+
+    @pytest.mark.parametrize("definition", [
+        "",  # the parent reads the same whichever children are in the repo
+        "dimension: code { sql: UPPER(${TABLE}.code) ;; }",
+        "measure: code { type: count }",
+    ])
+    def test_column_is_kept_in_a_view_another_one_extends(self, tmp_path, definition):
+        out = self.convert(
+            tmp_path, "view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; " + definition + " }")
+        assert out["dimensions"]["pair"]["sql"] == "code || '-' || status"
+        assert out["measures"]["pairs"]["sql"] == "code"
+        assert out["dimensions"]["follows"]["sql"] == "${code} || '!'"  # a field reference still follows the child
+
+    def test_reserved_word_keeps_the_field(self, tmp_path):
+        # `UPPER(group)` is not valid SQL
+        repo = make_repo(tmp_path, """
+            view: order_base {
+              dimension: group { sql: ${TABLE}.group ;; }
+              dimension: shown { sql: UPPER(${TABLE}.group) ;; }
+            }
+            view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "order_base", [("group", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${group})"
+
+    def test_column_named_like_a_sql_value_keeps_the_field(self, tmp_path):
+        # A bare `current_date` is today's date, not the column
+        repo = make_repo(tmp_path, """
+            view: order_base {
+              dimension: current_date { type: date sql: ${TABLE}.current_date ;; }
+              dimension: shown { sql: COALESCE(${TABLE}.current_date, NULL) ;; }
+            }
+            view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "order_base", [("current_date", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "COALESCE(${current_date}, NULL)"
+
+    def test_current_role_column_keeps_the_field(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: staff_base {
+              dimension: current_role { sql: ${TABLE}.current_role ;; }
+              dimension: shown { sql: UPPER(${TABLE}.current_role) ;; }
+            }
+            view: staff { extends: [staff_base] sql_table_name: hr.staff ;; }
+        """)
+        migrate(tmp_path, repo, "staff_base", [("current_role", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "staff_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${current_role})"
+
+    @pytest.mark.parametrize("sql, expected", [
+        # a bare column inside a subquery is the subquery's own column
+        ("EXISTS (SELECT 1 FROM shop.refunds r WHERE r.code = ${TABLE}.code)",
+         "EXISTS (SELECT 1 FROM shop.refunds r WHERE r.code = ${code})"),
+        # `code.id` would be read as column `id` of a view named `code`
+        ("UPPER(${TABLE}.code.id)", "UPPER(${code}.id)"),
+        ("UPPER(${TABLE}.code)", "UPPER(code)"),
+    ])
+    def test_column_that_needs_its_field(self, tmp_path, sql, expected):
+        repo = make_repo(tmp_path, """
+            view: code { dimension: code { sql: ${TABLE}.code ;; } dimension: shown { sql: %s ;; } }
+            view: shop_codes { extends: [code] sql_table_name: shop.codes ;; }
+        """ % sql)
+        migrate(tmp_path, repo, "code", [("code", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "code")[0]["dimensions"]["shown"]["sql"] == expected
+
+    @pytest.mark.parametrize("column", ["hash", "row", "start", "qualify"])
+    def test_words_reserved_in_one_warehouse_keep_the_field(self, tmp_path, column):
+        repo = make_repo(tmp_path, """
+            view: events {
+              dimension: %s { sql: ${TABLE}.%s ;; }
+              dimension: shown { sql: LOWER(${TABLE}.%s) ;; }
+            }
+            view: clicks { extends: [events] sql_table_name: shop.clicks ;; }
+        """ % (column, column, column))
+        migrate(tmp_path, repo, "events", [(column, "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "events")[0]["dimensions"]["shown"]["sql"] == "LOWER(${%s})" % column
+
+    def test_bare_column_in_a_subquery_is_reported(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: base { extension: required dimension: user_id { type: number } }
+            view: orders {
+              extends: [base]
+              sql_table_name: shop.orders ;;
+              dimension: again {
+                type: yesno
+                sql: EXISTS (SELECT 1 FROM shop.orders o WHERE o.user_id = ${TABLE}.user_id) ;;
+              }
+            }
+        """)
+        migrate(tmp_path, repo, "orders", [("again", "dimension")])
+        report = next((tmp_path / "out").rglob("orders*.md")).read_text()
+        assert "`user_id` is written without its table inside a subquery" in report

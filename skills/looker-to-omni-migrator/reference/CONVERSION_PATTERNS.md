@@ -474,6 +474,7 @@ With that config, a field labelled "SKU Code" is labelled "Product Code". A fiel
 | `sql_always_where` | topic `always_where_sql` |
 | `always_filter: { filters: [orders.created_date: "7 days ago for 7 days"] }` | topic `default_filters`: `orders.created: { time_for_duration: [7 complete days ago, 7 days], required: true }` |
 | `always_filter` with a string value `global`, a list `a,b`, or a number `5` | `is: global`, `is: [a, b]`, `is: 5`, each with `required: true` |
+| `always_filter` with `yes` on a yesno field | `is: true`, with `required: true` |
 | `always_filter` on a date field with a named period (`last month`, `this week`, `today`, `yesterday`, ...) | `is: last month`, with `required: true`; periods other than `last month` are flagged for verification |
 | `always_filter` with any other expression (`7 days`, `next month`, `-x`, `>5`) or no value | not written; reported with the Looker expression |
 | explore `fields: [ALL_FIELDS*, -orders.cost]` | topic `fields: [all_views.*, -orders.cost, "-tag:table_key"]` |

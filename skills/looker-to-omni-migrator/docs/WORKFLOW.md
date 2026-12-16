@@ -120,7 +120,7 @@ What happens to explore features:
 | `access_filter` | topic `access_filters` (create the user attributes in Omni) |
 | `sql_always_where`, `sql_always_having` | `always_where_sql`, `always_having_sql` (verify) |
 | `required_access_grants`, `hidden`, `group_label` | carried (define the grants in Omni) |
-| `always_filter` with `N days ago for N days` (also weeks, months), a string value or list, or one number | topic `default_filters` entry with `required: true` (verify) |
+| `always_filter` with `N days ago for N days` (also weeks, months), a string value or list, one number, or `yes` | topic `default_filters` entry with `required: true` (verify) |
 | `always_filter` with a named period on a date field (`last month`, `this week`, `today`, ...) | `is: last month` with `required: true` (periods other than `last month`: verify) |
 | `always_filter` with any other expression (`90 days`, `next month`) or no value | not written; reported with the Looker expression |
 | explore and join `fields:` | topic `fields:` selectors (`all_views.*, -view.a`; `-view.*, view.x`); reported when a list cannot be resolved |

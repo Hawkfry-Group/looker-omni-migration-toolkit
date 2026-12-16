@@ -722,6 +722,8 @@ view: summary {
             tmp_path, f"SELECT f.id FROM ${{{name}.SQL_TABLE_NAME}} f JOIN ${{orders.SQL_TABLE_NAME}} o ON f.id = o.id")
         assert ' '.join(view['sql'].split()) == f"SELECT f.id FROM ${{{name}}} f JOIN shop.orders o ON f.id = o.id"
         assert "Derived Tables Read By This One" in report and f"Migrate these views too ({name})" in report
+        # Omni keeps "No such view" on a view uploaded before the one it reads
+        assert "Upload them to Omni before this view" in report
         assert not any("not converted automatically" in issue for issue in result.issues)
 
     @pytest.mark.parametrize('name', ["reads_back", "reads_back_child", "reads_back_later"])

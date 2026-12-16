@@ -362,7 +362,8 @@ When merging:
 - Looker fields the existing view does not have are added: in-scope ones visible, the others hidden and tagged `in_omni_in_looker_not_csv` (as in a fresh run).
 - An existing `catalog` that the LookML source does not name stops the run (it could otherwise query a different database).
 - An existing `sql`, `query`, `table_name`, `schema` or `catalog` that differs from Looker is replaced and the conflict is reported.
-- `${TABLE}.col` becomes `${field}` only through a field whose final definition is exactly that column: never through an existing Omni field that is also a Looker field, or whose existing `sql` is an expression.
+- In a view that other views extend, `${TABLE}.col` is written as the raw column. Looker reads it from the table whatever a child view does to a field of that name, while `${field}` would follow the child. Three cases keep `${field}` when a field is exactly that column, because the bare name would read something else: a reserved word or SQL value (`group`, `current_date`), an expression with a subquery, and a column followed by a path (`a.b`). If a child redefines that field, check the SQL.
+- In any other view, `${TABLE}.col` becomes `${field}` only through a field whose final definition is exactly that column: never through an existing Omni field that is also a Looker field, or whose existing `sql` is an expression.
 - An existing file that cannot be parsed stops the run; it is never overwritten.
 - The merged view is validated (self-references, missing references, more than one primary key). If it fails, nothing is written.
 
@@ -416,12 +417,15 @@ default_filters:
     required: true
 ```
 
+A field without a view is a field of the explore's base view, as in Looker. A filter-only field (`filter:`) of a date type is written like any date field. When the topic's `fields:` list leaves a filtered field out, the field is added to the list and reported, because Omni rejects a default filter on an excluded field.
+
 Only these expressions are translated:
 
 | Looker expression | Omni |
 |---|---|
 | `N days ago for N days` (also weeks, months; same N and unit on both sides, N of 1 or more) on a date field | `time_for_duration: [N complete days ago, N days]` |
 | a named period on a date field: `last month`, `this month`, `last week`, `this week`, `last year`, `this year`, `last quarter`, `this quarter`, `today`, `yesterday` | `is: last month` (the period, lower case) |
+| `yes` or `true` on a yesno field (`no` is reported: in Looker it also returns the rows where the field is NULL) | `is: true` |
 | a plain value on a string field, e.g. `global` | `is: global` |
 | a comma list of values on a string field, `a,b` | `is: [a, b]` |
 | one number on a number field | `is: 5` |
@@ -429,7 +433,7 @@ Only these expressions are translated:
 - `complete` matters: Looker's "7 days ago for 7 days" is the last 7 complete days, without today.
 - The filter key is the Omni field. A timeframe field of a dimension group (`created_date`, `created_time`, `created_raw`) maps to the group's Omni name (`created`); a dimension of type `date`, `date_time` or `time` keeps its name. A field on an aliased join keeps the alias (`buyer.country`), and so does a field on an aliased base view (`sales.sold`).
 - Named periods: `is: last month` was tested on a live Omni instance and gives the previous calendar month. The other named periods use the same Omni mechanism and were not tested one by one, so each is written and listed under MANUAL ACTION REQUIRED as "Named date periods (verify)".
-- Not written, reported as MANUAL ACTION REQUIRED with the Looker expression and the reason: an empty value, `N days` (it includes today so far), any other period expression (`next month`, `last 2 months`, `tomorrow`), negations, wildcards, comparisons, `NULL`, yesno fields, measures, other timeframes (`created_week`), a field that is not view-qualified or not found in the view, and a field on a view that is not in the topic.
+- Not written, reported as MANUAL ACTION REQUIRED with the Looker expression and the reason: an empty value, `N days` (it includes today so far), any other period expression (`next month`, `last 2 months`, `tomorrow`), negations, wildcards, comparisons, `NULL`, `no` on a yesno field, measures, other timeframes (`created_week`), a filter-only field that is not a date or has its own `sql:`, a field not found in the view, a field the migration did not write (or that depends on one), and a field on a view that is not in the topic.
 - Translated filters are also listed under MANUAL ACTION REQUIRED as "carried", to be verified in Omni.
 
 ### Aliases (kept, scoped to the topic)
