@@ -103,7 +103,7 @@ filters:
 - Keys the migrator writes: `type`, `label`, `description`, `group_label`, `hidden`, `suggestion_list` (items with `value` and an optional `label`), `suggest_from_field`, `default_filter`, `filter_single_select_only`.
 - The view name in a token is the Omni view that has the field. A view that extends another names itself.
 - Mustache has no equivalent of Liquid `{% if %}`: it cannot remove SQL text. A choice between values can be written as `CASE WHEN {{ filters.view.p.value }} = 'a' THEN x ELSE y END`, in SELECT and GROUP BY alike. With no value picked the token is NULL, so the CASE takes its ELSE.
-- `sql:` can read another query view by name: `FROM ${order_facts} f`. Omni writes that view's SQL in a CTE named after it. Not stated in Omni's documentation; checked on a live instance with joins, inside a CTE, over three levels, and with a `query:` view inside. `${view.SQL_TABLE_NAME}` and a bare view name are both errors.
+- `sql:` can read another query view by name: `FROM ${order_facts} f`. Omni writes that view's SQL in a CTE named after it. Not stated in Omni's documentation; checked on a live instance with joins, inside a CTE, over three levels, and with a `query:` view inside. Upload the inner view to Omni first: a view uploaded before the one it reads shows "No such view", and keeps showing it until it is uploaded again. `${view.SQL_TABLE_NAME}` and a bare view name are both errors.
 
 ### 2.3 Template views and `extends`
 
@@ -154,7 +154,7 @@ dimensions:
 
 - **No `type:`.** Omni infers it. For booleans, write SQL that returns true/false.
 - **No `html:`.** Drop it and keep the field.
-- **Raw columns** are written bare (`sql: email`), never `${TABLE}.email`. `${email}` means the modeled field `email`; the migrator writes it only when a dimension of that name reads exactly that column.
+- **Raw columns** are written bare (`sql: email`), never `${TABLE}.email`. `${email}` means the modeled field `email`; the migrator writes it only when a dimension of that name reads exactly that column and no other view extends the view. In a child view `${email}` is the child's own `email`, so an extended view keeps the raw column.
 - **Same-view fields** use `${field}`. **Other views** use `${view.field}`.
 - **SQL is an expression**, never a `SELECT`.
 - **One primary key per view:** `primary_key: true`.

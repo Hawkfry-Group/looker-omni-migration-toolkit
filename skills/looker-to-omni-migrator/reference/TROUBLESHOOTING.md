@@ -125,6 +125,9 @@ The console ends with `⚠️ COMPLETED WITH N ITEM(S) NEEDING MANUAL ACTION` an
 | `x: \`type: column\` quotes the value as an identifier ...` | Check each allowed value of the parameter is a full column or `schema.table` name |
 | `...: the \`type: unquoted\` parameter is used both as an identifier and as a quoted string ...` | An Omni filter-only field has one type. Split the parameter in two, or rewrite the SQL by hand |
 | `Join x (NOT migrated): sql_on uses Liquid...` | Write the relationship by hand |
+| `Join x: column without a view` | The join compares a bare column (`AND is_active = TRUE`). Omni rejects it: write `${view.field}` in the relationship |
+| "No such view" on a derived table that reads another one | Upload the inner view, then upload this view again |
+| `Filter fields added to the topic fields:` | A required filter was on a field the explore hides. Users can now see that field |
 | `Unresolved field references` | A `${alias.field}` in a join condition or a row restriction names a field the aliased view does not have. Fix the reference in the topic |
 | `Alias references not verified` | The view behind an alias is not under `--looker-repo`, or is defined twice. Check the references by hand |
 | `Cross-view fields needing attention` | A field that references a join alias could not be converted or checked, or carries access grants. Write it in the topic's `views:` block by hand, or define the grants |

@@ -87,7 +87,7 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | Looker | Omni |
 |--------|------|
 | `dimension` with `type:` | dimension without `type:` |
-| `${TABLE}.column` | raw `column`, or `${field}` when another dimension is exactly that column; `sql:` omitted when a dimension reads its own column |
+| `${TABLE}.column` | raw `column`, or `${field}` when another dimension is exactly that column and no view extends this one; `sql:` omitted when a dimension reads its own column |
 | `dimension_group` (`type: time`) | one dimension; Omni provides the timeframes |
 | `${created_date}`, `${view.created_raw}` (timeframe of a dimension group) | `${created[date]}`, `${view.created[raw]}`; other timeframes are reported, not rewritten |
 | `measure` `type: sum` (and count, count_distinct, average, min, max, median, list, percentile) | `aggregate_type` of the same name |
@@ -118,7 +118,7 @@ Re-running the same view for a later phase merges into the earlier output: phase
 | field whose SQL names a join alias (`${shop.store_name}`) | left out of the view file; written in the `views:` block of each topic that has the alias |
 | field that reads a parameter or filter of its own view, joined under an alias | written again in the topic's `views:` block with the alias in the token |
 | explore `access_filter`, `sql_always_where`, `sql_always_having` | topic `access_filters`, `always_where_sql`, `always_having_sql` |
-| explore `always_filter` (`N days ago for N days`, named periods such as `last month`, string values, a number) | topic `default_filters` entry with `required: true`; other expressions are reported |
+| explore `always_filter` (`N days ago for N days`, named periods such as `last month`, string values, a number, `yes`) | topic `default_filters` entry with `required: true`; other expressions are reported |
 | explore `fields: [ALL_FIELDS*, -view.a]` | topic `fields: [all_views.*, -view.a, "-tag:table_key"]` |
 | join `fields: [view.x]`, `fields: []`, `fields: [-view.x]` | `-view.*, view.x`; `-view.*`; `-view.x` in the topic `fields:` (sets expanded) |
 | explore `extends` | topic `extends`, with the merged joins and settings written into the topic |

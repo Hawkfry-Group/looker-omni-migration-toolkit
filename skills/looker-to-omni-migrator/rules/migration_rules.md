@@ -362,7 +362,8 @@ When merging:
 - Looker fields the existing view does not have are added: in-scope ones visible, the others hidden and tagged `in_omni_in_looker_not_csv` (as in a fresh run).
 - An existing `catalog` that the LookML source does not name stops the run (it could otherwise query a different database).
 - An existing `sql`, `query`, `table_name`, `schema` or `catalog` that differs from Looker is replaced and the conflict is reported.
-- `${TABLE}.col` becomes `${field}` only through a field whose final definition is exactly that column: never through an existing Omni field that is also a Looker field, or whose existing `sql` is an expression.
+- In a view that other views extend, `${TABLE}.col` is always written as the raw column. Looker reads it from the table whatever a child view does to a field of that name, while `${field}` would follow the child.
+- In any other view, `${TABLE}.col` becomes `${field}` only through a field whose final definition is exactly that column: never through an existing Omni field that is also a Looker field, or whose existing `sql` is an expression.
 - An existing file that cannot be parsed stops the run; it is never overwritten.
 - The merged view is validated (self-references, missing references, more than one primary key). If it fails, nothing is written.
 
@@ -416,12 +417,15 @@ default_filters:
     required: true
 ```
 
+A field without a view is a field of the explore's base view, as in Looker. A filter-only field (`filter:`) of a date type is written like any date field. When the topic's `fields:` list leaves a filtered field out, the field is added to the list and reported, because Omni rejects a default filter on an excluded field.
+
 Only these expressions are translated:
 
 | Looker expression | Omni |
 |---|---|
 | `N days ago for N days` (also weeks, months; same N and unit on both sides, N of 1 or more) on a date field | `time_for_duration: [N complete days ago, N days]` |
 | a named period on a date field: `last month`, `this month`, `last week`, `this week`, `last year`, `this year`, `last quarter`, `this quarter`, `today`, `yesterday` | `is: last month` (the period, lower case) |
+| `yes` or `true` on a yesno field (`no` is reported: in Looker it also returns the rows where the field is NULL) | `is: true` |
 | a plain value on a string field, e.g. `global` | `is: global` |
 | a comma list of values on a string field, `a,b` | `is: [a, b]` |
 | one number on a number field | `is: 5` |

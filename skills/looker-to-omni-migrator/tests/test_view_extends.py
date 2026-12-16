@@ -817,3 +817,45 @@ class TestParsedOnce:
         # A filter on an inherited field of another view uses that field's type
         other = load_yaml(tmp_path / "out" / "views" / "other.view.yaml")
         assert other["measures"]["n"]["filters"] == {"orders.status": {"is": "complete"}}
+
+
+# ----------------------------------------------------------------------
+# `${TABLE}.column` in a view that other views extend
+# ----------------------------------------------------------------------
+
+class TestColumnInAnExtendedView:
+    """
+    Looker reads `${TABLE}.code` from the table whatever a child does to the
+    `code` dimension. `${code}` would follow the child's definition instead.
+    """
+    PARENT = """
+        view: order_base {
+          dimension: code { type: string sql: ${TABLE}.code ;; }
+          dimension: status { type: string sql: ${TABLE}.status ;; }
+          dimension: pair { type: string sql: ${TABLE}.code || '-' || ${TABLE}.status ;; }
+          dimension: follows { type: string sql: ${code} || '!' ;; }
+          measure: pairs { type: count_distinct sql: ${TABLE}.code ;; }
+        }
+    """
+    ROWS = [(name, "dimension") for name in ("code", "status", "pair", "follows")] + [("pairs", "measure")]
+
+    def convert(self, tmp_path, *children):
+        repo = make_repo(tmp_path, self.PARENT, *children)
+        result, _ = migrate(tmp_path, repo, "order_base", self.ROWS)
+        assert result.success, result.error_message
+        return output(tmp_path, "order_base")[0]
+
+    def test_field_is_used_in_a_view_nothing_extends(self, tmp_path):
+        assert self.convert(tmp_path)["dimensions"]["pair"]["sql"] == "${code} || '-' || ${status}"
+
+    @pytest.mark.parametrize("definition", [
+        "",  # the parent reads the same whichever children are in the repo
+        "dimension: code { sql: UPPER(${TABLE}.code) ;; }",
+        "measure: code { type: count }",
+    ])
+    def test_column_is_kept_in_a_view_another_one_extends(self, tmp_path, definition):
+        out = self.convert(
+            tmp_path, "view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; " + definition + " }")
+        assert out["dimensions"]["pair"]["sql"] == "code || '-' || status"
+        assert out["measures"]["pairs"]["sql"] == "code"
+        assert out["dimensions"]["follows"]["sql"] == "${code} || '!'"  # a field reference still follows the child
