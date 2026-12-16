@@ -257,12 +257,21 @@ class MigrationResult:
     relationships_file_path: Optional[Path] = None
 
 
+# Column names that need quotes in the common warehouses
+_RESERVED_WORDS = {'all', 'and', 'any', 'as', 'asc', 'between', 'by', 'case', 'cast', 'check', 'column', 'create',
+                   'cross', 'current', 'default', 'delete', 'desc', 'distinct', 'drop', 'else', 'end', 'exists',
+                   'false', 'for', 'from', 'full', 'grant', 'group', 'grouping', 'having', 'in', 'inner', 'insert',
+                   'interval', 'into', 'is', 'join', 'left', 'like', 'limit', 'natural', 'new', 'not', 'null',
+                   'offset', 'on', 'or', 'order', 'outer', 'over', 'partition', 'primary', 'range', 'references',
+                   'right', 'rows', 'select', 'set', 'some', 'table', 'tag', 'then', 'to', 'true', 'union', 'unique',
+                   'update', 'user', 'using', 'values', 'when', 'where', 'window', 'with'}
 # A bare name compared in a join condition: `AND is_active = TRUE`, `(region IN ('a'))`, `5 < score`
 _COMPARED = r'(?:=|<>|!=|<=?|>=?|\bIS\b|\b(?:NOT\s+)?(?:IN|LIKE|ILIKE|BETWEEN)\b)'
 _COLUMN_BEFORE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*' + _COMPARED, re.IGNORECASE)
 _COLUMN_AFTER_RE = re.compile(r'(?:=|<>|!=|<|>)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)', re.IGNORECASE)
 _NOT_A_COLUMN = {'and', 'or', 'not', 'null', 'true', 'false', 'between', 'in', 'is', 'like', 'ilike', 'case',
-                 'current_date', 'current_timestamp', 'current_time', 'sysdate', 'localtimestamp', 'localtime'}
+                 'current_date', 'current_timestamp', 'current_time', 'sysdate', 'localtimestamp', 'localtime',
+                 'current_user', 'session_user', 'user'}
 
 
 def unscoped_columns(sql_on: str) -> List[str]:
@@ -1073,10 +1082,7 @@ class MigrationOrchestrator:
             verified=verified,
             view_name=looker_view.view_name,
             canonical_mappings=self.config.canonical_mappings,
-            # In a view that others extend, `${field}` follows a child's own definition of the field while
-            # `${TABLE}.column` reads the table. The raw column is right for every child.
-            column_fields=({} if self._extending_views(looker_view.view_name)
-                           else self._column_fields(looker_view, existing_fields)),
+            column_fields=self._safe_column_fields(looker_view, existing_fields),
             field_types=field_types,
             type_resolver=lambda view, name: self._resolve_cross_view_type(view_resolver(view) or view, name),
             liquid_context=self._liquid_context(looker_view.view_name, goes_by),
@@ -1791,6 +1797,20 @@ class MigrationOrchestrator:
             action_required="Check each field against Looker. A field outside the CSV scope is written hidden."
         )
 
+    def _safe_column_fields(self, looker_view: LookerView, existing_fields: Dict) -> Dict[str, str]:
+        """
+        `_column_fields`, for the view as its children see it
+
+        In a view that others extend, `${field}` follows a child's own
+        definition of the field while `${TABLE}.column` reads the table, so
+        the raw column is the right form. A reserved word keeps the field:
+        bare, it is not valid SQL.
+        """
+        columns = self._column_fields(looker_view, existing_fields)
+        if self._extending_views(looker_view.view_name):
+            return {column: name for column, name in columns.items() if column.lower() in _RESERVED_WORDS}
+        return columns
+
     @staticmethod
     def _column_fields(looker_view: LookerView, existing_fields: Dict) -> Dict[str, str]:
         """
@@ -2285,7 +2305,16 @@ class MigrationOrchestrator:
                     carried.append(f"{looker_key} → topic `{omni_key}`")
                     manual.append((f"{looker_key} (carried)", f"Verify `{value}` returns the same rows in Omni."))
             if explore_info.always_filter:
+                reported = len(manual)
                 default_filters = self._build_default_filters(explore_info, set(skipped), manual, carried)
+                if declared.extends and declared.always_filter:
+                    for index in range(reported, len(manual)):
+                        title, text = manual[index]
+                        if title == "always_filter (NOT carried)":
+                            parents = ', '.join(f"`{parent}`" for parent in declared.extends)
+                            manual[index] = (title, f"{text}\nThis topic extends {parents}: a required filter the "
+                                                    f"parent topic has stays active here until it is overridden by "
+                                                    f"hand.")
                 if default_filters:
                     topic_extra['default_filters'] = default_filters
             if explore_info.conditionally_filter:
@@ -2714,6 +2743,9 @@ class MigrationOrchestrator:
         omni_field, kind, reason = self._filter_target(parsed_view, field_name)
         if reason:
             return None, None, reason, False
+        exposed = self._exposed_fields(looker_view).get(omni_field)
+        if (exposed is not None and exposed.reason and omni_field not in self._topic_scoped_fields(looker_view)):
+            return None, None, f"the field is not in the Omni view ({exposed.reason})", False
 
         if kind == 'date':
             condition, reason = translate_date_filter_expression(expression)
@@ -2754,6 +2786,13 @@ class MigrationOrchestrator:
             return None, None, f"dimension type `{looker_type}` is not translated automatically"
         if field_name in looker_view.measures:
             return None, None, "the field is a measure (a filter on a measure is applied after aggregation)"
+        if field_name in looker_view.filters:
+            if looker_view.filters[field_name].get('sql'):
+                return None, None, "the filter-only field adds a condition in `sql:`, which Omni has no form for"
+            filter_type = looker_view.filters[field_name].get('type')
+            if filter_type in DATE_DIMENSION_TYPES:
+                return field_name, 'date', None
+            return None, None, f"filter-only field type `{filter_type}` is not translated automatically"
         for group, data in looker_view.dimension_groups.items():
             if not field_name.startswith(f"{group}_") or data.get('type') != 'time':
                 continue
@@ -2764,11 +2803,6 @@ class MigrationOrchestrator:
             if data.get('timeframes') and timeframe not in data['timeframes']:
                 return None, None, f"timeframe `{timeframe}` is not in the `timeframes:` of dimension group `{group}`"
             return group, 'date', None
-        if field_name in looker_view.filters:
-            filter_type = looker_view.filters[field_name].get('type')
-            if filter_type in DATE_DIMENSION_TYPES:
-                return field_name, 'date', None
-            return None, None, f"filter-only field type `{filter_type}` is not translated automatically"
         return None, None, (f"the field is not defined in view `{looker_view.view_name}` as a dimension, a "
                             f"dimension group timeframe or a filter-only field")
 

@@ -859,3 +859,15 @@ class TestColumnInAnExtendedView:
         assert out["dimensions"]["pair"]["sql"] == "code || '-' || status"
         assert out["measures"]["pairs"]["sql"] == "code"
         assert out["dimensions"]["follows"]["sql"] == "${code} || '!'"  # a field reference still follows the child
+
+    def test_reserved_word_keeps_the_field(self, tmp_path):
+        # `UPPER(group)` is not valid SQL
+        repo = make_repo(tmp_path, """
+            view: order_base {
+              dimension: group { sql: ${TABLE}.group ;; }
+              dimension: shown { sql: UPPER(${TABLE}.group) ;; }
+            }
+            view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "order_base", [("group", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${group})"

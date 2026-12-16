@@ -331,6 +331,51 @@ class TestUntranslatableAlwaysFilter:
         assert "always_filter (carried)" not in report
         assert any(i.startswith("always_filter (NOT carried)") for i in result.issues)
 
+    @pytest.mark.parametrize("field, view_code, reason", [
+        ("period", "filter: period { type: date sql: {% condition period %} ${TABLE}.at {% endcondition %} ;; }",
+         "condition in `sql:`"),
+        ("made_date", "dimension_group: made { type: time datatype: epoch timeframes: [date] sql: ${TABLE}.made ;; }",
+         "not in the Omni view"),
+    ])
+    def test_field_the_view_migration_leaves_out(self, tmp_path, field, view_code, reason):
+        repo = make_repo(tmp_path, f"""
+            explore: visits {{
+              fields: [visits.id, visits.{field}]
+              always_filter: {{ filters: [{field}: "last month"] }}
+            }}
+        """, extra_files={"visits.view.lkml":
+                          "view: visits { dimension: id { primary_key: yes type: number } " + view_code + " }"})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert not [name for name in topic["fields"] if "made" in name or "period" in name]
+        assert reason in item(report, "always_filter (NOT carried)")
+
+    def test_filter_only_field_named_like_a_timeframe(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [made_period: "last month"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: id { primary_key: yes type: number }
+              dimension_group: made { type: time timeframes: [date] sql: ${TABLE}.made_at ;; }
+              filter: made_period { type: date }
+            }
+        """})
+        _, topic, _ = migrate(tmp_path, repo, "visits")
+        assert topic["default_filters"] == {"visits.made_period": {"is": "last month", "required": True}}
+
+    def test_filter_of_the_parent_explore_stays_and_is_reported(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: base {
+              extension: required
+              view_name: orders
+              always_filter: { filters: [orders.is_gift: "Yes"] }
+            }
+            explore: gifts { extends: [base] always_filter: { filters: [orders.is_gift: "No"] } }
+        """)
+        _, _, report = migrate(tmp_path, repo, "gifts")
+        section = item(report, "always_filter (NOT carried)")
+        assert "extends `base`" in section and "stays active" in section
+
     def test_filter_on_skipped_join_not_written(self, tmp_path):
         repo = make_repo(tmp_path, always_filter_explore('users.country: "Portugal"', """
           join: users {
@@ -896,7 +941,7 @@ class TestUnscopedColumnInJoin:
     @pytest.mark.parametrize("condition", [
         "", "AND ${users.active} = TRUE", "AND users.active = TRUE", "AND ${users.region} = 'is_active = 1'",
         "AND DATE(${users.created_raw}) = CURRENT_DATE -- region = 1", "AND ${users.active} IS NOT NULL",
-        "AND NOT ${users.active}", "AND ${orders.id} BETWEEN 1 AND 5", "AND ${orders.id} = CAST(${users.id} AS INT)",
+        "AND NOT ${users.active}", "AND ${users.name} = CURRENT_USER", "AND ${orders.id} BETWEEN 1 AND 5", "AND ${orders.id} = CAST(${users.id} AS INT)",
     ])
     def test_scoped_conditions_are_not(self, tmp_path, condition):
         repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
