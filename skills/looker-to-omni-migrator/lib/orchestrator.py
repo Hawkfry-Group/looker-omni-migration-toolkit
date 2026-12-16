@@ -257,14 +257,16 @@ class MigrationResult:
     relationships_file_path: Optional[Path] = None
 
 
-# Column names that need quotes in the common warehouses
+# Column names that need quotes in the common warehouses, or that read as a SQL value (`current_date`) without them
 _RESERVED_WORDS = {'all', 'and', 'any', 'as', 'asc', 'between', 'by', 'case', 'cast', 'check', 'column', 'create',
                    'cross', 'current', 'default', 'delete', 'desc', 'distinct', 'drop', 'else', 'end', 'exists',
                    'false', 'for', 'from', 'full', 'grant', 'group', 'grouping', 'having', 'in', 'inner', 'insert',
                    'interval', 'into', 'is', 'join', 'left', 'like', 'limit', 'natural', 'new', 'not', 'null',
                    'offset', 'on', 'or', 'order', 'outer', 'over', 'partition', 'primary', 'range', 'references',
                    'right', 'rows', 'select', 'set', 'some', 'table', 'tag', 'then', 'to', 'true', 'union', 'unique',
-                   'update', 'user', 'using', 'values', 'when', 'where', 'window', 'with'}
+                   'update', 'user', 'using', 'values', 'when', 'where', 'window', 'with', 'current_date',
+                   'current_time', 'current_timestamp', 'current_user', 'localtime', 'localtimestamp',
+                   'session_user', 'sysdate'}
 # A bare name compared in a join condition: `AND is_active = TRUE`, `(region IN ('a'))`, `5 < score`
 _COMPARED = r'(?:=|<>|!=|<=?|>=?|\bIS\b|\b(?:NOT\s+)?(?:IN|LIKE|ILIKE|BETWEEN)\b)'
 _COLUMN_BEFORE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*' + _COMPARED, re.IGNORECASE)
@@ -1152,6 +1154,9 @@ class MigrationOrchestrator:
             return blocked[name]
         if not result.omni_field:
             return '; '.join(result.warnings) or 'not convertible'
+        needs = sorted(dep for dep in result.dependencies if dep in topic_scoped)
+        if needs:
+            return f"depends on {', '.join(needs)}, which is topic-scoped"
         return None
 
     def _exposed_fields(self, view_name: str) -> Dict[str, ExposedField]:
@@ -2307,7 +2312,7 @@ class MigrationOrchestrator:
             if explore_info.always_filter:
                 reported = len(manual)
                 default_filters = self._build_default_filters(explore_info, set(skipped), manual, carried)
-                if declared.extends and declared.always_filter:
+                if inheritance is not None and declared.always_filter:
                     for index in range(reported, len(manual)):
                         title, text = manual[index]
                         if title == "always_filter (NOT carried)":
@@ -2388,14 +2393,19 @@ class MigrationOrchestrator:
             restrictions = self._field_restrictions(explore_info, topic_views, topic_fields, set(skipped))
             carried.extend(restrictions.carried)
             manual.extend(restrictions.manual)
+            filter_keys = list(topic_extra.get('default_filters') or {})
+            if inheritance is not None:
+                filter_keys += [key for key in self._parent_filter_keys(declared, set(skipped))
+                                if key not in filter_keys and key.split('.')[0] in topic_views]
+            added = self._keep_filter_fields(restrictions.selectors, filter_keys)
             if restrictions.carried:
                 manual.append((
                     "Field restrictions (carried)",
                     "Written to the topic `fields:` list. Looker hides the restricted fields; Omni rejects queries "
                     "that use them. Verify the fields exist under these names in Omni."
-                    + ''.join(f"\n- {item}" for item in restrictions.verify)
+                    + ''.join(f"\n- {item}" for item in restrictions.verify
+                              if not any(item.startswith(f"`{key}` is a filter-only") for key in added))
                 ))
-            added = self._keep_filter_fields(restrictions.selectors, topic_extra.get('default_filters') or {})
             if added:
                 manual.append((
                     "Filter fields added to the topic `fields:`",
@@ -2686,6 +2696,18 @@ class MigrationOrchestrator:
             ))
         return filters
 
+    def _parent_filter_keys(self, declared: ExploreInfo, skipped: Set[str]) -> List[str]:
+        """Fields of the required filters the topics named in `extends:` have, which stay active in this topic"""
+        keys: List[str] = []
+        for name in declared.extends:
+            parent, _ = self._find_explore(name)
+            if parent is None:
+                continue
+            parent, _ = self._resolve_inheritance(parent, [])
+            if parent.always_filter:
+                keys.extend(self._build_default_filters(parent, skipped, [], []))
+        return keys
+
     @staticmethod
     def _keep_filter_fields(selectors: List[str], filter_keys: Iterable[str]) -> List[str]:
         """
@@ -2743,8 +2765,15 @@ class MigrationOrchestrator:
         omni_field, kind, reason = self._filter_target(parsed_view, field_name)
         if reason:
             return None, None, reason, False
+        topic_scoped = self._topic_scoped_fields(looker_view)
         exposed = self._exposed_fields(looker_view).get(omni_field)
-        if (exposed is not None and exposed.reason and omni_field not in self._topic_scoped_fields(looker_view)):
+        if omni_field in topic_scoped:
+            missing = sorted(alias for alias in topic_scoped[omni_field]
+                             if alias != explore_info.base_alias and (alias not in joins or alias in skipped))
+            if missing:
+                return None, None, (f"the field needs {', '.join(f'`{alias}`' for alias in missing)}, which is not "
+                                    f"joined in the topic"), False
+        elif exposed is not None and exposed.reason:
             return None, None, f"the field is not in the Omni view ({exposed.reason})", False
 
         if kind == 'date':
@@ -2790,7 +2819,7 @@ class MigrationOrchestrator:
             if looker_view.filters[field_name].get('sql'):
                 return None, None, "the filter-only field adds a condition in `sql:`, which Omni has no form for"
             filter_type = looker_view.filters[field_name].get('type')
-            if filter_type in DATE_DIMENSION_TYPES:
+            if FILTER_TYPE_MAP.get(filter_type) == 'timestamp':
                 return field_name, 'date', None
             return None, None, f"filter-only field type `{filter_type}` is not translated automatically"
         for group, data in looker_view.dimension_groups.items():

@@ -376,6 +376,83 @@ class TestUntranslatableAlwaysFilter:
         section = item(report, "always_filter (NOT carried)")
         assert "extends `base`" in section and "stays active" in section
 
+    def test_topic_scoped_field_whose_join_is_skipped(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              join: buyer { from: users foreign_key: uid }
+              fields: [visits.uid]
+              always_filter: { filters: [city: "Bath"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: uid { type: number } dimension: city { sql: ${buyer.country} ;; } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "visits.city" not in topic["fields"]
+        assert "buyer" in item(report, "always_filter (NOT carried)")
+
+    def test_field_that_depends_on_a_topic_scoped_one(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              join: buyer { from: users relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }
+              always_filter: { filters: [day: "last month"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: uid { type: number }
+              dimension_group: joined { type: time timeframes: [date] sql: ${buyer.country} ;; }
+              dimension: day { type: date sql: ${joined_date} ;; }
+            }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "topic-scoped" in item(report, "always_filter (NOT carried)")
+
+    def test_filter_only_field_of_a_type_the_view_migration_rejects(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [visits.period: "last month"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: id { primary_key: yes type: number } filter: period { type: time } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "default_filters" not in topic
+        assert "filter-only field type `time`" in item(report, "always_filter (NOT carried)")
+
+    def test_field_of_an_inherited_filter_is_kept_in_the_topic(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: base { view_name: orders always_filter: { filters: [orders.is_gift: "yes"] } }
+            explore: gifts {
+              extends: [base]
+              fields: [orders.id]
+              always_filter: { filters: [orders.is_gift: "no"] }
+            }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "gifts")
+        assert "default_filters" not in topic
+        assert "orders.is_gift" in topic["fields"]
+        assert "`orders.is_gift`" in item(report, "Filter fields added to the topic `fields:`")
+
+    def test_no_parent_filter_note_when_inheritance_fails(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: orders { extends: [missing] always_filter: { filters: [orders.is_gift: "no"] } }
+        """)
+        _, topic, report = migrate(tmp_path, repo, "orders")
+        assert "extends" not in topic
+        assert "stays active" not in report
+
+    def test_filter_only_field_added_is_not_reported_as_left_out(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits {
+              fields: [visits.id, visits.period]
+              always_filter: { filters: [visits.period: "last month"] }
+            }
+        """, extra_files={"visits.view.lkml": """
+            view: visits { dimension: id { type: number } filter: period { type: date } }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "visits")
+        assert "visits.period" in topic["fields"]
+        assert "It was left out of the topic `fields:` list" not in report
+
     def test_filter_on_skipped_join_not_written(self, tmp_path):
         repo = make_repo(tmp_path, always_filter_explore('users.country: "Portugal"', """
           join: users {

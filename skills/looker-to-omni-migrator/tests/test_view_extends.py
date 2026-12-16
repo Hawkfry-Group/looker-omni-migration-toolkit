@@ -871,3 +871,15 @@ class TestColumnInAnExtendedView:
         """)
         migrate(tmp_path, repo, "order_base", [("group", "dimension"), ("shown", "dimension")])
         assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${group})"
+
+    def test_column_named_like_a_sql_value_keeps_the_field(self, tmp_path):
+        # A bare `current_date` is today's date, not the column
+        repo = make_repo(tmp_path, """
+            view: order_base {
+              dimension: current_date { type: date sql: ${TABLE}.current_date ;; }
+              dimension: shown { sql: COALESCE(${TABLE}.current_date, NULL) ;; }
+            }
+            view: shop_orders { extends: [order_base] sql_table_name: shop.orders ;; }
+        """)
+        migrate(tmp_path, repo, "order_base", [("current_date", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "COALESCE(${current_date}, NULL)"
