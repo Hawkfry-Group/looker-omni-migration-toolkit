@@ -193,20 +193,20 @@ class TestRequiredDefaultFilters:
     def test_filter_only_date_field(self, tmp_path):
         repo = make_repo(tmp_path, """
             explore: cohorts {
-              always_filter: { filters: [cohorts.sample_period: "30 days ago for 30 days"] }
+              always_filter: { filters: [cohorts.signup_window: "14 days ago for 14 days"] }
             }
         """, extra_files={"cohorts.view.lkml": """
             view: cohorts {
               derived_table: {
-                sql: SELECT id FROM shop.orders WHERE {% condition sample_period %} created_at {% endcondition %} ;;
+                sql: SELECT id FROM shop.orders WHERE {% condition signup_window %} created_at {% endcondition %} ;;
               }
-              filter: sample_period { type: date }
+              filter: signup_window { type: date }
               dimension: id { primary_key: yes type: number sql: ${TABLE}.id ;; }
             }
         """})
         _, topic, report = migrate(tmp_path, repo, "cohorts")
         assert topic["default_filters"] == {
-            "cohorts.sample_period": {"time_for_duration": ["30 complete days ago", "30 days"], "required": True}
+            "cohorts.signup_window": {"time_for_duration": ["14 complete days ago", "14 days"], "required": True}
         }
         assert "always_filter (NOT carried)" not in report
 
