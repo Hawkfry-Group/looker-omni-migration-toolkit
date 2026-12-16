@@ -154,7 +154,7 @@ dimensions:
 
 - **No `type:`.** Omni infers it. For booleans, write SQL that returns true/false.
 - **No `html:`.** Drop it and keep the field.
-- **Raw columns** are written bare (`sql: email`), never `${TABLE}.email`. `${email}` means the modeled field `email`; the migrator writes it only when a dimension of that name reads exactly that column and no other view extends the view. In a child view `${email}` is the child's own `email`, so an extended view keeps the raw column.
+- **Raw columns** are written bare (`sql: email`), never `${TABLE}.email`. `${email}` means the modeled field `email`; the migrator writes it only when a dimension of that name reads exactly that column and no other view extends the view. In a child view `${email}` is the child's own `email`, so an extended view keeps the raw column, apart from the exceptions in migration_rules.md (reserved words, subqueries, paths).
 - **Same-view fields** use `${field}`. **Other views** use `${view.field}`.
 - **SQL is an expression**, never a `SELECT`.
 - **One primary key per view:** `primary_key: true`.
