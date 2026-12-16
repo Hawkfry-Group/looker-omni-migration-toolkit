@@ -910,3 +910,31 @@ class TestColumnInAnExtendedView:
         """ % sql)
         migrate(tmp_path, repo, "code", [("code", "dimension"), ("shown", "dimension")])
         assert output(tmp_path, "code")[0]["dimensions"]["shown"]["sql"] == expected
+
+    @pytest.mark.parametrize("column", ["hash", "row", "start", "qualify"])
+    def test_words_reserved_in_one_warehouse_keep_the_field(self, tmp_path, column):
+        repo = make_repo(tmp_path, """
+            view: events {
+              dimension: %s { sql: ${TABLE}.%s ;; }
+              dimension: shown { sql: LOWER(${TABLE}.%s) ;; }
+            }
+            view: clicks { extends: [events] sql_table_name: shop.clicks ;; }
+        """ % (column, column, column))
+        migrate(tmp_path, repo, "events", [(column, "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "events")[0]["dimensions"]["shown"]["sql"] == "LOWER(${%s})" % column
+
+    def test_bare_column_in_a_subquery_is_reported(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: base { extension: required dimension: user_id { type: number } }
+            view: orders {
+              extends: [base]
+              sql_table_name: shop.orders ;;
+              dimension: again {
+                type: yesno
+                sql: EXISTS (SELECT 1 FROM shop.orders o WHERE o.user_id = ${TABLE}.user_id) ;;
+              }
+            }
+        """)
+        migrate(tmp_path, repo, "orders", [("again", "dimension")])
+        report = next((tmp_path / "out").rglob("orders*.md")).read_text()
+        assert "`user_id` is written without its table inside a subquery" in report

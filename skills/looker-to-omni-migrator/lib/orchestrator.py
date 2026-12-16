@@ -266,14 +266,24 @@ _RESERVED_WORDS = {'all', 'and', 'any', 'as', 'asc', 'between', 'by', 'case', 'c
                    'right', 'rows', 'select', 'set', 'some', 'table', 'tag', 'then', 'to', 'true', 'union', 'unique',
                    'update', 'user', 'using', 'values', 'when', 'where', 'window', 'with', 'current_date',
                    'current_time', 'current_timestamp', 'current_user', 'localtime', 'localtimestamp',
-                   'session_user', 'sysdate', 'current_role', 'current_schema', 'current_catalog',
+                   'session_user', 'sysdate',
+                   # reserved in BigQuery, Snowflake or Redshift
+                   'account', 'analyze', 'array', 'at', 'both', 'collate', 'connection', 'constraint', 'contains',
+                   'cube', 'database', 'define', 'do', 'enum', 'escape', 'except', 'exclude', 'extract', 'fetch',
+                   'following', 'freeze', 'groups', 'hash', 'identity', 'if', 'ignore', 'ilike', 'increment',
+                   'intersect', 'issue', 'language', 'lateral', 'leading', 'lookup', 'merge', 'minus', 'no', 'nulls',
+                   'of', 'off', 'offline', 'old', 'only', 'open', 'organization', 'overlaps', 'parallel', 'percent',
+                   'permissions', 'preceding', 'proto', 'qualify', 'recursive', 'regexp', 'respect', 'revoke',
+                   'rlike', 'rollup', 'row', 'sample', 'schema', 'similar', 'snapshot', 'start', 'struct', 'system',
+                   'tablesample', 'top', 'trailing', 'treat', 'trigger', 'unbounded', 'unnest', 'view', 'whenever',
+                   'within', 'without', 'current_role', 'current_schema', 'current_catalog',
                    'current_database'}
 # A bare name compared in a join condition: `AND is_active = TRUE`, `(region IN ('a'))`, `5 < score`
 _COMPARED = r'(?:=|<>|!=|<=?|>=?|\bIS\b|\b(?:NOT\s+)?(?:IN|LIKE|ILIKE|BETWEEN)\b)'
 _COLUMN_BEFORE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*' + _COMPARED, re.IGNORECASE)
 _COLUMN_AFTER_RE = re.compile(r'(?:=|<>|!=|<|>)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)', re.IGNORECASE)
 # A bare name that is a condition by itself: `AND is_active`, `(NOT is_active OR ...)`
-_COLUMN_ALONE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)',
+_COLUMN_ALONE_RE = re.compile(r'(?:^|(?<!\w)\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)',
                               re.IGNORECASE)
 _NOT_A_COLUMN = {'and', 'or', 'not', 'null', 'true', 'false', 'between', 'in', 'is', 'like', 'ilike', 'case',
                  'current_date', 'current_timestamp', 'current_time', 'sysdate', 'localtimestamp', 'localtime',
@@ -2740,6 +2750,7 @@ class MigrationOrchestrator:
                 return f"`{view}.{field}` is not in the Omni view ({exposed.reason})"
         data = next((fields[field] for fields in self._field_kinds(full).values() if field in fields), {})
         sql = data.get('sql') if isinstance(data.get('sql'), str) else ''
+        sql = ' '.join(text for text, is_code in split_sql(sql) if is_code)  # a reference in a comment is not read
         references = [(view, name) for name in _LOCAL_REF_RE.findall(sql) if name != 'TABLE']
         references += [(view if name in (view, real) else name, target) for name, target in _FIELD_REF_RE.findall(sql)]
         for target_view, name in references:
@@ -3316,7 +3327,7 @@ class MigrationOrchestrator:
         items: List[str] = []
         for name, real in topic_views.items():
             full = self._full_view(real)
-            sql = (full.derived_table or {}).get('sql') if full is not None else None
+            sql = self._derived_sql(real) if full is not None else None
             if not isinstance(sql, str) or not has_liquid(sql):
                 continue
             translation = translate_liquid(sql, self._liquid_context(real, name if name != real else None))

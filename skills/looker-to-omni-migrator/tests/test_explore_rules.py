@@ -455,6 +455,8 @@ class TestUntranslatableAlwaysFilter:
 
     @pytest.mark.parametrize("explore, warned", [
         ("explore: sales { from: visits always_filter: { filters: [sales.period: \"last month\"] } }", True),
+        ("view: old_visits { extends: [visits] } "
+         "explore: sales { from: old_visits always_filter: { filters: [sales.period: \"last month\"] } }", True),
         ("explore: sales { view_name: visits always_filter: { filters: [visits.period: \"last month\"] } }", False),
     ])
     def test_default_that_does_not_reach_the_derived_table(self, tmp_path, explore, warned):
@@ -474,6 +476,21 @@ class TestUntranslatableAlwaysFilter:
         assert (title in report) is warned
         if warned:
             assert "last month" in item(report, title)
+
+    def test_reference_in_a_removed_comment_does_not_count(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            explore: visits { always_filter: { filters: [visits.segment: "retail"] } }
+        """, extra_files={"visits.view.lkml": """
+            view: visits {
+              dimension: id { primary_key: yes type: number }
+              dimension: band { type: tier tiers: [0, 100] sql: ${TABLE}.amount ;; }
+              dimension: segment {
+                sql: ${TABLE}.seg /* {% if band._is_filtered %} || ${band} {% endif %} */ ;;
+              }
+            }
+        """})
+        _, topic, _ = migrate(tmp_path, repo, "visits")
+        assert topic["default_filters"] == {"visits.segment": {"is": "retail", "required": True}}
 
     def test_no_parent_filter_note_when_inheritance_fails(self, tmp_path):
         repo = make_repo(tmp_path, """
@@ -1066,7 +1083,7 @@ class TestUnscopedColumnInJoin:
         "AND DATE(${users.created_raw}) = CURRENT_DATE -- region = 1", "AND ${users.active} IS NOT NULL",
         "AND NOT ${users.active}", "AND ${users.name} = CURRENT_USER", "AND ${orders.id} BETWEEN 1 AND 5",
         "AND users.active", "AND NOT users.active", "AND COALESCE(users.active, TRUE)", "AND TRUE",
-        "AND EXISTS (SELECT 1)", "AND ${orders.id} = CAST(${users.id} AS INT)",
+        "AND EXISTS (SELECT 1)", "AND DATE_TRUNC(${orders.id}, WEEK(MONDAY)) = ${users.id}", "AND ${orders.id} = CAST(${users.id} AS INT)",
     ])
     def test_scoped_conditions_are_not(self, tmp_path, condition):
         repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")

@@ -689,6 +689,11 @@ class RuleApplier:
                 return column
             if target and target != field_name:
                 return '${' + target + '}'
+            if has_subquery:
+                warning = (f"`{column}` is written without its table inside a subquery, where it can read the "
+                           f"subquery's own column: check the SQL")
+                if warning not in warnings:
+                    warnings.append(warning)
             return column
 
         out = []
