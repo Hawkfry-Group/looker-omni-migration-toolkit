@@ -883,3 +883,14 @@ class TestColumnInAnExtendedView:
         """)
         migrate(tmp_path, repo, "order_base", [("current_date", "dimension"), ("shown", "dimension")])
         assert output(tmp_path, "order_base")[0]["dimensions"]["shown"]["sql"] == "COALESCE(${current_date}, NULL)"
+
+    def test_current_role_column_keeps_the_field(self, tmp_path):
+        repo = make_repo(tmp_path, """
+            view: staff_base {
+              dimension: current_role { sql: ${TABLE}.current_role ;; }
+              dimension: shown { sql: UPPER(${TABLE}.current_role) ;; }
+            }
+            view: staff { extends: [staff_base] sql_table_name: hr.staff ;; }
+        """)
+        migrate(tmp_path, repo, "staff_base", [("current_role", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "staff_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${current_role})"

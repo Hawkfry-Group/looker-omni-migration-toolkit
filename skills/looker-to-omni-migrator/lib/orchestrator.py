@@ -266,11 +266,15 @@ _RESERVED_WORDS = {'all', 'and', 'any', 'as', 'asc', 'between', 'by', 'case', 'c
                    'right', 'rows', 'select', 'set', 'some', 'table', 'tag', 'then', 'to', 'true', 'union', 'unique',
                    'update', 'user', 'using', 'values', 'when', 'where', 'window', 'with', 'current_date',
                    'current_time', 'current_timestamp', 'current_user', 'localtime', 'localtimestamp',
-                   'session_user', 'sysdate'}
+                   'session_user', 'sysdate', 'current_role', 'current_schema', 'current_catalog',
+                   'current_database'}
 # A bare name compared in a join condition: `AND is_active = TRUE`, `(region IN ('a'))`, `5 < score`
 _COMPARED = r'(?:=|<>|!=|<=?|>=?|\bIS\b|\b(?:NOT\s+)?(?:IN|LIKE|ILIKE|BETWEEN)\b)'
 _COLUMN_BEFORE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*' + _COMPARED, re.IGNORECASE)
 _COLUMN_AFTER_RE = re.compile(r'(?:=|<>|!=|<|>)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)', re.IGNORECASE)
+# A bare name that is a condition by itself: `AND is_active`, `(NOT is_active OR ...)`
+_COLUMN_ALONE_RE = re.compile(r'(?:^|\(|\bAND\b|\bOR\b|\bNOT\b)\s*([A-Za-z_]\w*)\s*(?=$|\)|\bAND\b|\bOR\b)',
+                              re.IGNORECASE)
 _NOT_A_COLUMN = {'and', 'or', 'not', 'null', 'true', 'false', 'between', 'in', 'is', 'like', 'ilike', 'case',
                  'current_date', 'current_timestamp', 'current_time', 'sysdate', 'localtimestamp', 'localtime',
                  'current_user', 'session_user', 'user'}
@@ -282,7 +286,8 @@ def unscoped_columns(sql_on: str) -> List[str]:
     code = ''.join(text if is_code else (' ' if text.startswith(('--', '#', '/*')) else ' 0 ')
                    for text, is_code in split_sql(sql_on))
     code = re.sub(r'\$\{[^}]*\}', ' 0 ', code).strip()
-    found = [m.group(1) for pattern in (_COLUMN_BEFORE_RE, _COLUMN_AFTER_RE) for m in pattern.finditer(code)]
+    found = [m.group(1) for pattern in (_COLUMN_BEFORE_RE, _COLUMN_AFTER_RE, _COLUMN_ALONE_RE)
+             for m in pattern.finditer(code)]
     return [name for name in dict.fromkeys(found) if name.lower() not in _NOT_A_COLUMN]
 
 
@@ -1154,9 +1159,6 @@ class MigrationOrchestrator:
             return blocked[name]
         if not result.omni_field:
             return '; '.join(result.warnings) or 'not convertible'
-        needs = sorted(dep for dep in result.dependencies if dep in topic_scoped)
-        if needs:
-            return f"depends on {', '.join(needs)}, which is topic-scoped"
         return None
 
     def _exposed_fields(self, view_name: str) -> Dict[str, ExposedField]:
@@ -2309,17 +2311,23 @@ class MigrationOrchestrator:
                     topic_extra[omni_key] = value
                     carried.append(f"{looker_key} → topic `{omni_key}`")
                     manual.append((f"{looker_key} (carried)", f"Verify `{value}` returns the same rows in Omni."))
+            # Converted here to know which fields a required filter can use; reported with the other field notes
+            topic_field_notes: List[Tuple[str, str]] = []
+            topic_fields, topic_field_lines = self._topic_scoped_for_topic(
+                topic_views, phase, verified, topic_field_notes)
             if explore_info.always_filter:
                 reported = len(manual)
-                default_filters = self._build_default_filters(explore_info, set(skipped), manual, carried)
-                if inheritance is not None and declared.always_filter:
+                default_filters = self._build_default_filters(
+                    explore_info, set(skipped), manual, carried, topic_views, topic_fields)
+                if inheritance is not None:
                     for index in range(reported, len(manual)):
                         title, text = manual[index]
                         if title == "always_filter (NOT carried)":
                             parents = ', '.join(f"`{parent}`" for parent in declared.extends)
-                            manual[index] = (title, f"{text}\nThis topic extends {parents}: a required filter the "
+                            manual[index] = (title, f"{text}\nThis topic extends {parents}: any required filter a "
                                                     f"parent topic has stays active here until it is overridden by "
-                                                    f"hand.")
+                                                    f"hand. If this topic has a `fields:` list, the list must "
+                                                    f"include the field of that filter.")
                 if default_filters:
                     topic_extra['default_filters'] = default_filters
             if explore_info.conditionally_filter:
@@ -2380,7 +2388,7 @@ class MigrationOrchestrator:
                 if label and name in topic_views and label != self._own_view_label(topic_views[name]):
                     topic_view_blocks.setdefault(name, {})['label'] = label
                     carried.append(f"view_label of `{name}` → `label: {label}` in the topic's `views:` block")
-            topic_fields, topic_field_lines = self._topic_scoped_for_topic(topic_views, phase, verified, manual)
+            manual.extend(topic_field_notes)
             extending = {name for name, block in topic_view_blocks.items() if 'extends' in block}
             alias_fields, alias_field_lines = self._alias_token_fields(topic_views, extending, verified, manual)
             self._report_lost_defaults(topic_views, manual)
@@ -2393,11 +2401,7 @@ class MigrationOrchestrator:
             restrictions = self._field_restrictions(explore_info, topic_views, topic_fields, set(skipped))
             carried.extend(restrictions.carried)
             manual.extend(restrictions.manual)
-            filter_keys = list(topic_extra.get('default_filters') or {})
-            if inheritance is not None:
-                filter_keys += [key for key in self._parent_filter_keys(declared, set(skipped))
-                                if key not in filter_keys and key.split('.')[0] in topic_views]
-            added = self._keep_filter_fields(restrictions.selectors, filter_keys)
+            added = self._keep_filter_fields(restrictions.selectors, topic_extra.get('default_filters') or {})
             if restrictions.carried:
                 manual.append((
                     "Field restrictions (carried)",
@@ -2629,7 +2633,9 @@ class MigrationOrchestrator:
         explore_info: ExploreInfo,
         skipped: Set[str],
         manual: List[Tuple[str, str]],
-        carried: List[str]
+        carried: List[str],
+        topic_views: Dict[str, str],
+        topic_fields: Dict[str, Dict[str, Dict[str, Dict]]]
     ) -> Dict[str, Dict[str, Any]]:
         """
         Looker always_filter -> required Omni default filters
@@ -2651,6 +2657,8 @@ class MigrationOrchestrator:
             quoted = f'`{looker_field}: "{"" if expression is None else expression}"`'
             key, condition, reason, is_date = self._translate_always_filter(
                 explore_info, skipped, looker_field, expression)
+            if reason is None:
+                reason = self._missing_in_topic(*key.split('.', 1), topic_views, topic_fields, set())
             if reason is None and key in filters:
                 reason = f"`{key}` already has a filter from another always_filter entry"
             if reason:
@@ -2696,17 +2704,56 @@ class MigrationOrchestrator:
             ))
         return filters
 
-    def _parent_filter_keys(self, declared: ExploreInfo, skipped: Set[str]) -> List[str]:
-        """Fields of the required filters the topics named in `extends:` have, which stay active in this topic"""
-        keys: List[str] = []
-        for name in declared.extends:
-            parent, _ = self._find_explore(name)
-            if parent is None:
-                continue
-            parent, _ = self._resolve_inheritance(parent, [])
-            if parent.always_filter:
-                keys.extend(self._build_default_filters(parent, skipped, [], []))
-        return keys
+    def _missing_in_topic(
+        self,
+        view: str,
+        field: str,
+        topic_views: Dict[str, str],
+        topic_fields: Dict[str, Dict[str, Dict[str, Dict]]],
+        seen: Set[Tuple[str, str]]
+    ) -> Optional[str]:
+        """
+        Why a field, or a field its SQL reads, does not work in the topic;
+        None when nothing is known to be missing
+
+        `view` is a name in the topic. `topic_fields` holds the fields the
+        topic writes in its own `views:` block.
+        """
+        if (view, field) in seen:
+            return None
+        seen.add((view, field))
+        real = topic_views.get(view)
+        if real is None:
+            return f"`{view}.{field}` is needed, and `{view}` is not joined in the topic"
+        full = self._full_view(real)
+        if full is None:
+            return None
+        scoped = self._topic_scoped_fields(real)
+        if field in scoped:
+            if not any(field in fields for fields in topic_fields.get(view, {}).values()):
+                return (f"`{view}.{field}` is topic-scoped (it needs "
+                        f"{', '.join(f'`{alias}`' for alias in sorted(scoped[field]))}) and was not written into "
+                        f"this topic")
+        else:
+            exposed = self._exposed_fields(real).get(field)
+            if exposed is not None and exposed.reason:
+                return f"`{view}.{field}` is not in the Omni view ({exposed.reason})"
+        data = next((fields[field] for fields in self._field_kinds(full).values() if field in fields), {})
+        sql = data.get('sql') if isinstance(data.get('sql'), str) else ''
+        references = [(view, name) for name in _LOCAL_REF_RE.findall(sql) if name != 'TABLE']
+        references += [(view if name in (view, real) else name, target) for name, target in _FIELD_REF_RE.findall(sql)]
+        for target_view, name in references:
+            target = self._full_view(topic_views.get(target_view, ''))
+            if target is not None and not any(name in fields for fields in self._field_kinds(target).values()):
+                groups = [group for group, values in target.dimension_groups.items()
+                          if name.startswith(f"{group}_") and values.get('type') == 'time']
+                name = max(groups, key=len) if groups else name
+            if target_view == view and field not in scoped and name in scoped:
+                return f"`{view}.{field}` is not in the Omni view (it depends on `{name}`, which is topic-scoped)"
+            reason = self._missing_in_topic(target_view, name, topic_views, topic_fields, seen)
+            if reason:
+                return reason
+        return None
 
     @staticmethod
     def _keep_filter_fields(selectors: List[str], filter_keys: Iterable[str]) -> List[str]:
@@ -2765,17 +2812,6 @@ class MigrationOrchestrator:
         omni_field, kind, reason = self._filter_target(parsed_view, field_name)
         if reason:
             return None, None, reason, False
-        topic_scoped = self._topic_scoped_fields(looker_view)
-        exposed = self._exposed_fields(looker_view).get(omni_field)
-        if omni_field in topic_scoped:
-            missing = sorted(alias for alias in topic_scoped[omni_field]
-                             if alias != explore_info.base_alias and (alias not in joins or alias in skipped))
-            if missing:
-                return None, None, (f"the field needs {', '.join(f'`{alias}`' for alias in missing)}, which is not "
-                                    f"joined in the topic"), False
-        elif exposed is not None and exposed.reason:
-            return None, None, f"the field is not in the Omni view ({exposed.reason})", False
-
         if kind == 'date':
             condition, reason = translate_date_filter_expression(expression)
             if condition is None:

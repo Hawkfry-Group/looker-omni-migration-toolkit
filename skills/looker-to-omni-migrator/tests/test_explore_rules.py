@@ -418,19 +418,40 @@ class TestUntranslatableAlwaysFilter:
         assert "default_filters" not in topic
         assert "filter-only field type `time`" in item(report, "always_filter (NOT carried)")
 
-    def test_field_of_an_inherited_filter_is_kept_in_the_topic(self, tmp_path):
+    def test_filter_of_a_grandparent_is_reported(self, tmp_path):
         repo = make_repo(tmp_path, """
             explore: base { view_name: orders always_filter: { filters: [orders.is_gift: "yes"] } }
-            explore: gifts {
-              extends: [base]
-              fields: [orders.id]
-              always_filter: { filters: [orders.is_gift: "no"] }
-            }
+            explore: regular { extends: [base] always_filter: { filters: [orders.is_gift: "no"] } }
+            explore: regular_ids { extends: [regular] fields: [orders.id] }
         """)
-        _, topic, report = migrate(tmp_path, repo, "gifts")
+        _, topic, report = migrate(tmp_path, repo, "regular_ids")
+        section = item(report, "always_filter (NOT carried)")
+        assert "extends `regular`" in section and "`fields:` list" in section
+        assert topic["fields"] == ["-all_views.*", "orders.id", "-tag:table_key"]
+
+    @pytest.mark.parametrize("join, view_code, reason", [
+        # written neither in the view nor in the topic: Omni has no `year` timeframe reference
+        ("join: buyer { from: people relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }",
+         "dimension: shown { type: yesno sql: ${buyer.made_year} = 2025 ;; }", "`visits.shown`"),
+        # the view it reads is not joined
+        ("join: people { foreign_key: uid }",
+         "dimension: shown { type: yesno sql: ${people.country} = 'US' ;; }", "`people`"),
+        # two levels above a field that is not in the view
+        ("join: buyer { from: people relationship: many_to_one sql_on: ${visits.uid} = ${buyer.id} ;; }",
+         "dimension_group: signup { type: time timeframes: [date] sql: ${buyer.made_raw} ;; } "
+         "dimension: signup_day { type: date sql: ${signup_date} ;; } "
+         "dimension: shown { type: yesno sql: ${signup_day} = CURRENT_DATE ;; }", "`visits.signup_day`"),
+    ])
+    def test_field_that_cannot_work_in_the_topic(self, tmp_path, join, view_code, reason):
+        repo = make_repo(tmp_path, "explore: visits { " + join +
+                         ' always_filter: { filters: [visits.shown: "yes"] } }', extra_files={
+                             "visits.view.lkml": "view: visits { dimension: uid { type: number } " + view_code + " }",
+                             "people.view.lkml": "view: people { dimension: id { primary_key: yes type: number } "
+                                                 "dimension: country {} dimension_group: made { type: time "
+                                                 "timeframes: [raw, year] sql: ${TABLE}.made_at ;; } }"})
+        _, topic, report = migrate(tmp_path, repo, "visits")
         assert "default_filters" not in topic
-        assert "orders.is_gift" in topic["fields"]
-        assert "`orders.is_gift`" in item(report, "Filter fields added to the topic `fields:`")
+        assert reason in item(report, "always_filter (NOT carried)")
 
     def test_no_parent_filter_note_when_inheritance_fails(self, tmp_path):
         repo = make_repo(tmp_path, """
@@ -1007,6 +1028,9 @@ class TestUnscopedColumnInJoin:
         ("and (deleted_at IS NULL)", "deleted_at"),
         ("AND region IN ('a', 'b')", "region"),
         ("AND 5 < score", "score"),
+        ("AND is_active", "is_active"),
+        ("AND NOT is_active", "is_active"),
+        ("AND (is_active OR ${users.id} = 1)", "is_active"),
     ])
     def test_is_reported(self, tmp_path, condition, column):
         repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
@@ -1018,7 +1042,9 @@ class TestUnscopedColumnInJoin:
     @pytest.mark.parametrize("condition", [
         "", "AND ${users.active} = TRUE", "AND users.active = TRUE", "AND ${users.region} = 'is_active = 1'",
         "AND DATE(${users.created_raw}) = CURRENT_DATE -- region = 1", "AND ${users.active} IS NOT NULL",
-        "AND NOT ${users.active}", "AND ${users.name} = CURRENT_USER", "AND ${orders.id} BETWEEN 1 AND 5", "AND ${orders.id} = CAST(${users.id} AS INT)",
+        "AND NOT ${users.active}", "AND ${users.name} = CURRENT_USER", "AND ${orders.id} BETWEEN 1 AND 5",
+        "AND users.active", "AND NOT users.active", "AND COALESCE(users.active, TRUE)", "AND TRUE",
+        "AND EXISTS (SELECT 1)", "AND ${orders.id} = CAST(${users.id} AS INT)",
     ])
     def test_scoped_conditions_are_not(self, tmp_path, condition):
         repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
