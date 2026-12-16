@@ -894,3 +894,19 @@ class TestColumnInAnExtendedView:
         """)
         migrate(tmp_path, repo, "staff_base", [("current_role", "dimension"), ("shown", "dimension")])
         assert output(tmp_path, "staff_base")[0]["dimensions"]["shown"]["sql"] == "UPPER(${current_role})"
+
+    @pytest.mark.parametrize("sql, expected", [
+        # a bare column inside a subquery is the subquery's own column
+        ("EXISTS (SELECT 1 FROM shop.refunds r WHERE r.code = ${TABLE}.code)",
+         "EXISTS (SELECT 1 FROM shop.refunds r WHERE r.code = ${code})"),
+        # `code.id` would be read as column `id` of a view named `code`
+        ("UPPER(${TABLE}.code.id)", "UPPER(${code}.id)"),
+        ("UPPER(${TABLE}.code)", "UPPER(code)"),
+    ])
+    def test_column_that_needs_its_field(self, tmp_path, sql, expected):
+        repo = make_repo(tmp_path, """
+            view: code { dimension: code { sql: ${TABLE}.code ;; } dimension: shown { sql: %s ;; } }
+            view: shop_codes { extends: [code] sql_table_name: shop.codes ;; }
+        """ % sql)
+        migrate(tmp_path, repo, "code", [("code", "dimension"), ("shown", "dimension")])
+        assert output(tmp_path, "code")[0]["dimensions"]["shown"]["sql"] == expected

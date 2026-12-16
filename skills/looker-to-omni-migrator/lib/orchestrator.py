@@ -1089,7 +1089,8 @@ class MigrationOrchestrator:
             verified=verified,
             view_name=looker_view.view_name,
             canonical_mappings=self.config.canonical_mappings,
-            column_fields=self._safe_column_fields(looker_view, existing_fields),
+            column_fields=self._column_fields(looker_view, existing_fields),
+            raw_columns=self._raw_columns(looker_view, existing_fields),
             field_types=field_types,
             type_resolver=lambda view, name: self._resolve_cross_view_type(view_resolver(view) or view, name),
             liquid_context=self._liquid_context(looker_view.view_name, goes_by),
@@ -1804,19 +1805,18 @@ class MigrationOrchestrator:
             action_required="Check each field against Looker. A field outside the CSV scope is written hidden."
         )
 
-    def _safe_column_fields(self, looker_view: LookerView, existing_fields: Dict) -> Dict[str, str]:
+    def _raw_columns(self, looker_view: LookerView, existing_fields: Dict) -> Set[str]:
         """
-        `_column_fields`, for the view as its children see it
+        Columns to write bare in a view that others extend
 
-        In a view that others extend, `${field}` follows a child's own
-        definition of the field while `${TABLE}.column` reads the table, so
-        the raw column is the right form. A reserved word keeps the field:
-        bare, it is not valid SQL.
+        There `${field}` follows a child's own definition of the field, while
+        `${TABLE}.column` reads the table, so the raw column is the right
+        form. A reserved word keeps the field: bare, it is not valid SQL.
         """
-        columns = self._column_fields(looker_view, existing_fields)
-        if self._extending_views(looker_view.view_name):
-            return {column: name for column, name in columns.items() if column.lower() in _RESERVED_WORDS}
-        return columns
+        if not self._extending_views(looker_view.view_name):
+            return set()
+        return {column for column in self._column_fields(looker_view, existing_fields)
+                if column.lower() not in _RESERVED_WORDS}
 
     @staticmethod
     def _column_fields(looker_view: LookerView, existing_fields: Dict) -> Dict[str, str]:
@@ -2391,7 +2391,7 @@ class MigrationOrchestrator:
             manual.extend(topic_field_notes)
             extending = {name for name, block in topic_view_blocks.items() if 'extends' in block}
             alias_fields, alias_field_lines = self._alias_token_fields(topic_views, extending, verified, manual)
-            self._report_lost_defaults(topic_views, manual)
+            self._report_lost_defaults(topic_views, topic_extra.get('default_filters') or {}, manual)
             for fields_by_view in (topic_fields, alias_fields):
                 for name, sections in fields_by_view.items():
                     for section, fields in sections.items():
@@ -3273,7 +3273,7 @@ class MigrationOrchestrator:
                 if name not in in_view_file or not result.omni_field or not result.liquid:
                     continue
                 if not (any(target.local for target in result.liquid.fields)
-                        or f"{{{{ {alias}.in_query }}}}" in result.omni_field.sql):
+                        or f"{{{{ {alias}.in_query }}}}" in (result.omni_field.sql or '')):
                     continue
                 names.append(name)
                 if alias not in declared:
@@ -3298,10 +3298,15 @@ class MigrationOrchestrator:
             ))
         return blocks, lines
 
-    def _report_lost_defaults(self, topic_views: Dict[str, str], manual: List[Tuple[str, str]]) -> None:
+    def _report_lost_defaults(
+        self,
+        topic_views: Dict[str, str],
+        default_filters: Dict[str, Dict[str, Any]],
+        manual: List[Tuple[str, str]]
+    ) -> None:
         """
         Manual item for derived tables that read, through an alias, a
-        parameter or filter with a default value
+        parameter or filter with a default value or a topic default filter
 
         Omni fills the token in the `sql:` of a query view when a value is
         picked on the alias, and leaves it empty when none is: the default
@@ -3321,6 +3326,10 @@ class MigrationOrchestrator:
                 if not target.alias or owner is None or target.kind not in ('parameter', 'filter'):
                     continue
                 default = (owner.parameters.get(target.name) or owner.filters.get(target.name) or {}).get('default_value')
+                topic_default = default_filters.get(f"{target.view}.{target.name}")
+                if topic_default:
+                    default = ', '.join(f"{operator}: {value}" for operator, value in topic_default.items()
+                                        if operator != 'required')
                 if default not in (None, ''):
                     lost[target.token] = str(default)
             if lost:
@@ -3330,7 +3339,7 @@ class MigrationOrchestrator:
             manual.append((
                 "Default values that do not reach a derived table",
                 "The SQL of these derived tables reads a parameter or filter through an alias. Omni fills in a value "
-                "the user picks, and not the default value: a query with nothing picked runs as if the filter had "
+                "the user picks, and not the default value, even when the topic requires the filter: a query with nothing picked runs as if the filter had "
                 "no value. Set the value on every dashboard and saved query that uses the topic:\n"
                 + '\n'.join(items)
             ))

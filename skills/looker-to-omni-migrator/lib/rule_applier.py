@@ -143,7 +143,7 @@ omni_dim = result.omni_field
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .config import DEFAULT_CANONICAL_MAPPINGS
 from .liquid_translator import (
@@ -558,6 +558,7 @@ class RuleApplier:
         view_name: Optional[str] = None,
         canonical_mappings: Optional[Dict[str, str]] = None,
         column_fields: Optional[Dict[str, str]] = None,
+        raw_columns: Iterable[str] = (),
         field_types: Optional[Dict[str, str]] = None,
         type_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
         liquid_context: Optional[LiquidContext] = None,
@@ -573,6 +574,7 @@ class RuleApplier:
         # {warehouse column: field name} for fields whose sql is exactly that
         # column. Only these let `${TABLE}.column` become `${field}`.
         self.column_fields: Dict[str, str] = dict(column_fields or {})
+        self.raw_columns: Set[str] = set(raw_columns)
         # {field name: Looker type} for this view ('time' for dimension
         # groups, 'measure' for measures); used to pick the filter grammar
         self.field_types: Dict[str, str] = dict(field_types or {})
@@ -662,6 +664,8 @@ class RuleApplier:
           field of the view is defined as exactly that column (equivalence
           proven), otherwise the raw column name `column`. Never produces a
           self-reference.
+        - A column in `raw_columns` (a view that others extend) stays raw,
+          except in an expression with a subquery or before a path (`.b`)
         - `${field}` and `${view.field}` are left unchanged
 
         Raises UnsafeSQL (the field must be migrated by hand) when:
@@ -675,9 +679,14 @@ class RuleApplier:
         changes: List[str] = []
         warnings: List[str] = []
 
+        # Bare, a column in a subquery is the subquery's own, and one with a path (`a.b`) reads as `view.column`
+        has_subquery = any(is_code and re.search(r'\bSELECT\b', text, re.IGNORECASE) for text, is_code in split_sql(sql))
+
         def _column(match):
             column = match.group(1)
             target = self.column_fields.get(column)
+            if column in self.raw_columns and not has_subquery and match.string[match.end():match.end() + 1] != '.':
+                return column
             if target and target != field_name:
                 return '${' + target + '}'
             return column

@@ -453,6 +453,28 @@ class TestUntranslatableAlwaysFilter:
         assert "default_filters" not in topic
         assert reason in item(report, "always_filter (NOT carried)")
 
+    @pytest.mark.parametrize("explore, warned", [
+        ("explore: sales { from: visits always_filter: { filters: [sales.period: \"last month\"] } }", True),
+        ("explore: sales { view_name: visits always_filter: { filters: [visits.period: \"last month\"] } }", False),
+    ])
+    def test_default_that_does_not_reach_the_derived_table(self, tmp_path, explore, warned):
+        # Checked on a live instance: the SQL of an aliased query view gets a picked value, not the topic default
+        repo = make_repo(tmp_path, explore, extra_files={"visits.view.lkml": """
+            view: visits {
+              derived_table: {
+                sql: SELECT id FROM shop.visits WHERE {% condition period %} made_at {% endcondition %} ;;
+              }
+              filter: period { type: date }
+              dimension: id { primary_key: yes type: number }
+            }
+        """})
+        _, topic, report = migrate(tmp_path, repo, "sales")
+        assert len(topic["default_filters"]) == 1
+        title = "Default values that do not reach a derived table"
+        assert (title in report) is warned
+        if warned:
+            assert "last month" in item(report, title)
+
     def test_no_parent_filter_note_when_inheritance_fails(self, tmp_path):
         repo = make_repo(tmp_path, """
             explore: orders { extends: [missing] always_filter: { filters: [orders.is_gift: "no"] } }
@@ -1050,3 +1072,16 @@ class TestUnscopedColumnInJoin:
         repo = make_repo(tmp_path, "explore: orders {" + self.join(condition) + "}")
         _, _, report = migrate(tmp_path, repo)
         assert "column without a view" not in report
+
+
+def test_commented_liquid_on_a_plain_column_in_an_extended_view(tmp_path):
+    repo = make_repo(tmp_path, "explore: sales { from: visits }", extra_files={"visits.view.lkml": """
+        view: visits {
+          sql_table_name: shop.visits ;;
+          parameter: rate { type: number default_value: "1" }
+          dimension: base_amount { hidden: yes type: number sql: ${TABLE}.amount ;; }
+          dimension: amount { type: number sql: ${TABLE}.amount /* * {% parameter rate %} */ ;; }
+        }
+        view: old_visits { extends: [visits] }
+    """})
+    migrate(tmp_path, repo, "sales")
