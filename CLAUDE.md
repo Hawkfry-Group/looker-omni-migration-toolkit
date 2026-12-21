@@ -22,6 +22,7 @@ looker-omni-migration-toolkit/
 ├── .claude-plugin/                # plugin and marketplace manifests
 ├── skills/
 │   ├── looker-erd/
+│   ├── looker-to-omni-content-migrator/
 │   ├── looker-to-omni-migrator/
 │   ├── materialization-review/
 │   └── sankey-diagram/            # includes system_activity_tile_count.sql
@@ -92,6 +93,20 @@ python skills/looker-to-omni-migrator/scripts/migrate.py --parse-access-grants
 ```
 
 **Output:** `{view}.view.yaml` (or `{view}.query.view` for derived tables) and `{view}.migration.md` per view; `{explore}.topic.yaml`, `{explore}_explore.md` and, when at least one join converts, `{explore}.relationships` per explore. Defaults write to `migration/staging/{views,topics,reports}`. After each run, surface every MANUAL ACTION REQUIRED item to the user. See the skill's `SKILL.md` for instructions and `rules/` for conversion rules.
+
+#### `looker-to-omni-content-migrator`
+Migrate Looker dashboards and standalone Looks onto migrated Omni topics as native Omni v2 Dashboards or topic-backed Omni Apps, mirrored beneath a configurable root folder (default `migration/`, `scope: "restricted"`). Uses Python 3.9+ stdlib only:
+
+```bash
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py capture \
+  --dashboard 101 --window "2026/01/01 to 2026/01/08" --output ./contracts/dash_101
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py plan \
+  --ir ./contracts/dash_101/ir.json
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py verify \
+  --manifest ./manifest.json --output ./verify --model-id <SHARED_MODEL_UUID>
+```
+
+**Output:** Read-only Looker IR, golden rows and PNG baselines (`capture`), deterministic Dashboard vs Omni App routing (`plan`), mirrored Omni folder provisioning (`folders`), and governance readback + Content Validator + query parity + headless Omni PNG renders (`verify`). See `skills/looker-to-omni-content-migrator/SKILL.md` and `reference/ARCHITECTURE.md`.
 
 ### Agents
 
