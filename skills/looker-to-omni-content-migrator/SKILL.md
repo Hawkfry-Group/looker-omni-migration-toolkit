@@ -5,7 +5,7 @@ description: "Migrate Looker dashboards and Looks to Omni as strictly topic-back
 
 # Looker to Omni Content Migrator (v1)
 
-Migrate Looker Dashboards and standalone Looks into Omni using a three-phase Software Factory workflow:
+A Python library (`lib/`) plus capture/plan/folders/verify CLI (`scripts/migrate_content.py`) for migrating Looker Dashboards and standalone Looks into Omni using a three-phase Software Factory workflow:
 
 1. **Phase A (Immutable Contract):** Capture read-only Looker IR, golden query results on a fixed closed date window, downstream Look dependencies, and a Looker PNG baseline, then lock the contract directory read-only (`0444`/`0555`).
 2. **Phase B (Governed Build and Deterministic Verification):** Provision mirrored Omni folders rooted under `migration/` (default `scope: "restricted"`), deploy native Omni v2 Dashboards or topic-backed Omni Apps, extend only the document's workbook model for dashboard-scoped custom fields, and verify governance readback, Content Validator, cell-by-cell data parity, and headless Omni PNG renders.
@@ -61,9 +61,39 @@ python3 <skill-dir>/scripts/migrate_content.py folders --ir ./contracts/dash_101
 
 ### 3. Build and Deploy (Using `lib/`)
 
-- For native dashboards and Looks, use `lib.omni_v2_builder` (`build_topic_query`, `translate_looker_filter`, `build_safe_divide_calc`, `layer_line_vis`, `layer_stacked_cartesian_vis`, `scale_looker_layout`, `deploy_v2_dashboard`).
+Add `<skill-dir>` to `PYTHONPATH` when importing the builders in your migration script:
+
+```bash
+PYTHONPATH=<skill-dir> python3 my_build_script.py
+```
+
+- For native dashboards and Looks, use `lib.omni_v2_builder` (`build_topic_query`, `translate_looker_filter`, `build_safe_divide_calc`, `layer_line_vis`, `layer_stacked_cartesian_vis`, `scale_looker_layout`, `deploy_v2_dashboard` with optional `workbook_extensions`).
 - For dashboards with cross-explore merges, use `lib.omni_app_builder` (`make_app_query_tab`, `render_app_html`, `deploy_omni_app`).
-- For dashboard-specific custom fields, use `lib.workbook_model` (`open_or_reuse_main_draft`, `apply_workbook_extensions`) against the draft's fresh `workbookModelId`. Never cache `workbookModelId` across publishes.
+- For dashboard-specific custom fields, pass `workbook_extensions: list[WorkbookFieldSpec]` to `deploy_v2_dashboard` or `deploy_omni_app` (or call `lib.workbook_model.open_main_draft` + `apply_workbook_extensions`). Opening a draft fails on HTTP 409 by default so another editor's draft is never hijacked; pass `existing_draft_id` explicitly only when continuing your own draft.
+- Record each deployed item in `manifest.json`:
+
+```json
+{
+  "dash_101": {
+    "omni_identifier": "abc12345",
+    "omni_folder_id": "00000000-0000-0000-0000-000000000001",
+    "target_mode": "dashboard",
+    "golden_path": "./contracts/dash_101/golden.json",
+    "parity_tiles": [
+      {
+        "omni_tile_name": "Daily Revenue",
+        "looker_tile_id": "10",
+        "kind": "flat",
+        "x_looker": "orders.created_date",
+        "x_omni": "orders.created[date]",
+        "is_date_dim": true,
+        "columns": [{"looker": "orders.revenue", "omni": "orders.revenue"}]
+      }
+    ]
+  }
+}
+```
+
 - Remember canonical browser URLs: `/dashboards/<id>` for dashboards/Looks, `/apps/<id>` for Omni Apps.
 
 ### 4. Verify Governance, Parity, and Renders
@@ -75,7 +105,8 @@ python3 <skill-dir>/scripts/migrate_content.py verify \
   --model-id <SHARED_MODEL_UUID> \
   --root-folder migration \
   --window-start 2026-01-01 \
-  --window-end 2026-01-08
+  --window-end 2026-01-08 \
+  --require-parity
 ```
 
 Then visually inspect each `verify/<item>_omni.png` side-by-side against `contracts/<item>/looker.png` and complete `reference/REVIEW_CHECKLIST.md`.

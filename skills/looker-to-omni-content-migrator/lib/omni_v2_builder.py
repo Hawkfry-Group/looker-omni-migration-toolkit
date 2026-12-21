@@ -16,6 +16,7 @@ from typing import Any
 
 from lib.http_client import OmniClient
 from lib.router import canonical_url
+from lib.workbook_model import WorkbookFieldSpec, apply_workbook_extensions, open_main_draft
 
 
 REQUIRED_QUERY_KEYS = (
@@ -34,14 +35,21 @@ REQUIRED_QUERY_KEYS = (
 )
 
 FORBIDDEN_TILE_QUERY_KEYS = ("modelId", "model_extension_id")
+UNSUPPORTED_STRING_TOKENS = frozenset({"null", "-null", "empty", "-empty"})
 
 
-def filter_past_days(days: int) -> dict[str, Any]:
+def filter_past_days(days: int, *, start_days_ago: int | None = None) -> dict[str, Any]:
+    """Build an Omni relative date window.
+
+    Supports both trailing windows (``30 days ago`` for ``30 days``) and shifted
+    windows (``30 days ago`` for ``7 days``).
+    """
+    start = days if start_days_ago is None else start_days_ago
     return {
         "type": "date",
         "kind": "TIME_FOR_INTERVAL_DURATION",
         "ui_type": "PAST",
-        "left_side": f"{days} days ago",
+        "left_side": f"{start} days ago",
         "right_side": f"{days} days",
     }
 
@@ -58,11 +66,15 @@ def filter_date_between(start_iso: str, end_iso_exclusive: str) -> dict[str, Any
 
 def filter_string_equals(values: str | list[str], *, is_negative: bool = False) -> dict[str, Any]:
     vals = [values] if isinstance(values, str) else list(values)
+    if not vals:
+        raise ValueError("String EQUALS filter requires at least one value.")
     return {"type": "string", "kind": "EQUALS", "values": vals, "is_negative": is_negative}
 
 
 def filter_number_equals(values: int | float | list[int | float], *, is_negative: bool = False) -> dict[str, Any]:
     vals = [values] if not isinstance(values, list) else list(values)
+    if not vals:
+        raise ValueError("Number EQUALS filter requires at least one value.")
     out: dict[str, Any] = {"type": "number", "kind": "EQUALS", "values": vals}
     if is_negative:
         out["is_negative"] = True
@@ -78,14 +90,29 @@ def filter_not_null() -> dict[str, Any]:
     return {"type": "null", "is_negative": True}
 
 
+def _strip_matching_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        return token[1:-1]
+    return token
+
+
 def translate_looker_filter(expr: str, field_type: str = "string") -> dict[str, Any]:
-    """Translate common Looker filter expressions into typed Omni filter objects."""
+    """Translate Looker filter expressions into typed Omni filter objects.
+
+    Raises ``ValueError`` rather than silently mis-translating unsupported Looker
+    filter syntax (wildcards, NULL/EMPTY keywords, mixed include/exclude lists,
+    empty strings, or quoted commas).
+    """
     raw = str(expr).strip()
+    if not raw:
+        raise ValueError(f"Empty Looker filter expression for field_type={field_type!r}")
 
     if field_type == "date":
         m_past = re.match(r"^(\d+)\s+days?\s+ago\s+for\s+(\d+)\s+days?$", raw, flags=re.I)
         if m_past:
-            return filter_past_days(int(m_past.group(2)))
+            start_days = int(m_past.group(1))
+            duration_days = int(m_past.group(2))
+            return filter_past_days(duration_days, start_days_ago=start_days)
         m_between = re.match(r"^(\d{4})[/-](\d{2})[/-](\d{2})\s+to\s+(\d{4})[/-](\d{2})[/-](\d{2})$", raw, flags=re.I)
         if m_between:
             s = f"{m_between.group(1)}-{m_between.group(2)}-{m_between.group(3)}"
@@ -108,17 +135,50 @@ def translate_looker_filter(expr: str, field_type: str = "string") -> dict[str, 
             v = float(m_gte.group(1))
             return {"type": "number", "kind": "GREATER_THAN_OR_EQUAL_TO", "values": [int(v) if v.is_integer() else v]}
         parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts:
+            raise ValueError(f"Unsupported Looker number filter expression: {expr!r}")
         nums: list[int | float] = []
         for p in parts:
             v = float(p)
             nums.append(int(v) if v.is_integer() else v)
         return filter_number_equals(nums)
 
-    # Default: string
-    parts = [p.strip().strip('"').strip("'") for p in raw.split(",") if p.strip()]
-    if parts and all(p.startswith("-") for p in parts):
-        return filter_string_equals([p[1:] for p in parts], is_negative=True)
-    return filter_string_equals(parts, is_negative=False)
+    if field_type != "string":
+        raise ValueError(f"Unsupported field_type {field_type!r}; expected 'string', 'number', or 'date'")
+
+    # Reject quoted commas (ambiguous under naive comma splitting)
+    in_quote = False
+    for ch in raw:
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == "," and in_quote:
+            raise ValueError(f"Quoted commas in Looker string filter require manual translation: {expr!r}")
+
+    raw_parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not raw_parts:
+        raise ValueError(f"Empty Looker string filter expression: {expr!r}")
+
+    neg_flags: list[bool] = []
+    values: list[str] = []
+    for tok in raw_parts:
+        if tok.lower() in UNSUPPORTED_STRING_TOKENS:
+            raise ValueError(f"Looker NULL/EMPTY string filter must use typed null/IS_EMPTY filter: {expr!r}")
+        is_neg = tok.startswith("-")
+        body = tok[1:].strip() if is_neg else tok
+        unquoted = _strip_matching_quotes(body)
+        if "%" in unquoted or "_" in unquoted and body.startswith("%"):
+            raise ValueError(f"Wildcard Looker string filter requires CONTAINS/SQL_LIKE translation: {expr!r}")
+        if "%" in unquoted:
+            raise ValueError(f"Wildcard Looker string filter requires CONTAINS/SQL_LIKE translation: {expr!r}")
+        if not unquoted:
+            raise ValueError(f"Empty value inside Looker string filter: {expr!r}")
+        neg_flags.append(is_neg)
+        values.append(unquoted)
+
+    if any(neg_flags) and not all(neg_flags):
+        raise ValueError(f"Mixed positive and negated string filter requires composite filter: {expr!r}")
+
+    return filter_string_equals(values, is_negative=all(neg_flags))
 
 
 def build_topic_query(
@@ -144,7 +204,7 @@ def build_topic_query(
             if not isinstance(fv, dict):
                 raise ValueError(f"Filter for {fk!r} must be a typed filter object, got {type(fv).__name__}")
 
-    q: dict[str, Any] = {
+    return {
         "table": table,
         "fields": list(fields),
         "limit": int(limit),
@@ -158,7 +218,6 @@ def build_topic_query(
         "pivots": list(pivots or []),
         "userEditedSQL": "",
     }
-    return q
 
 
 def build_safe_divide_calc(
@@ -290,18 +349,21 @@ def scale_looker_layout(
     *,
     vertical_scale: int = 6,
 ) -> dict[str, dict[str, int]]:
-    """Convert Looker's 24-column grid coordinates to Omni's 24-column grid with scaled heights."""
+    """Convert Looker's 24-column grid coordinates to Omni's 24-column grid without overlap."""
+    if vertical_scale <= 0:
+        raise ValueError("vertical_scale must be positive.")
     positions: dict[str, dict[str, int]] = {}
     for comp in looker_components:
         eid = str(comp.get("dashboard_element_id") or "")
         tkey = element_to_tile_key.get(eid)
         if not tkey:
             continue
+        raw_h = int(comp.get("height") or 8)
         positions[tkey] = {
             "x": int(comp.get("column") or 0),
             "y": int(comp.get("row") or 0) * vertical_scale,
             "w": int(comp.get("width") or 12),
-            "h": max(24, int(comp.get("height") or 8) * vertical_scale),
+            "h": max(vertical_scale, raw_h * vertical_scale),
         }
     return positions
 
@@ -351,19 +413,55 @@ def deploy_v2_dashboard(
     payload: dict[str, Any],
     *,
     existing_identifier: str | None = None,
+    existing_draft_id: str | None = None,
+    workbook_extensions: list[WorkbookFieldSpec] | None = None,
     target_mode: str = "dashboard",
 ) -> dict[str, Any]:
-    """Create or update (via draft -> publish) an Omni v2 Dashboard or Look Workbook."""
+    """Create or update (via draft -> optional workbook extensions -> publish) an Omni v2 Dashboard.
+
+    When ``workbook_extensions`` are provided on a new document, creates an empty
+    document shell first, opens a draft, writes the combined workbook YAML, patches
+    tiles referencing those fields onto the same draft, and publishes atomically.
+    """
     errors = validate_v2_envelope(payload)
     if errors:
         raise ValueError("Invalid Omni v2 payload:\n  - " + "\n  - ".join(errors))
 
+    shared_model_id = str(payload.get("modelId") or "")
+    patch_keys = ("name", "description", "summary", "queryPresentations", "controls", "containers", "settings")
+    patch_body = {k: payload[k] for k in patch_keys if k in payload}
+
     if existing_identifier:
-        patch_keys = ("name", "description", "summary", "queryPresentations", "controls", "containers", "settings")
-        patch_body = {k: payload[k] for k in patch_keys if k in payload}
-        client.json("PATCH", f"/api/v2/documents/{existing_identifier}/draft", body=patch_body)
-        client.json("POST", f"/api/v2/documents/{existing_identifier}/draft/publish")
         doc_id = existing_identifier
+        draft_id, wb_model_id = open_main_draft(
+            client,
+            doc_id,
+            summary=str(payload.get("summary") or f"Update {payload.get('name', doc_id)}"),
+            existing_draft_id=existing_draft_id,
+        )
+        if workbook_extensions:
+            apply_workbook_extensions(client, wb_model_id, shared_model_id, workbook_extensions)
+        client.json("PATCH", f"/api/v2/documents/{doc_id}/draft/{draft_id}", body=patch_body)
+        client.json("POST", f"/api/v2/documents/{doc_id}/draft/publish")
+    elif workbook_extensions:
+        shell = {
+            "modelId": shared_model_id,
+            "folderId": payload.get("folderId"),
+            "name": payload["name"],
+            "description": payload.get("description") or "",
+            "summary": f"Create shell for {payload['name']} prior to workbook extensions",
+            "queryPresentations": {"data": {}, "order": []},
+        }
+        res = client.json("POST", "/api/v2/documents", body=shell, ok_codes=(200, 201))
+        doc_id = str(res["identifier"])
+        draft_id, wb_model_id = open_main_draft(
+            client,
+            doc_id,
+            summary=str(payload.get("summary") or f"Add workbook extensions and tiles to {payload['name']}"),
+        )
+        apply_workbook_extensions(client, wb_model_id, shared_model_id, workbook_extensions)
+        client.json("PATCH", f"/api/v2/documents/{doc_id}/draft/{draft_id}", body=patch_body)
+        client.json("POST", f"/api/v2/documents/{doc_id}/draft/publish")
     else:
         res = client.json("POST", "/api/v2/documents", body=payload, ok_codes=(200, 201))
         doc_id = str(res["identifier"])

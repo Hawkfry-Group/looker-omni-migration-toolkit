@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +23,7 @@ def list_all_folders(client: OmniClient) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     cursor: str | None = None
     while True:
-        qs = f"?pageSize=100&cursor={cursor}" if cursor else "?pageSize=100"
+        qs = f"?pageSize=100&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else "?pageSize=100"
         data = client.json("GET", f"/api/v1/folders{qs}")
         batch = data.get("records") or []
         records.extend(batch)
@@ -52,16 +53,22 @@ def ensure_folder_path(
     segments: list[str],
     *,
     scope: str = "restricted",
+    allow_broader_existing_scope: bool = False,
     existing_folders: list[dict[str, Any]] | None = None,
 ) -> ProvisionedFolder:
     """Create any missing Omni folders along ``segments`` and return the leaf folder.
 
     Uses ``scope="restricted"`` by default so migrated UAT content stays private
-    until reviewed and promoted.
+    until reviewed and promoted. Refuses to silently reuse an existing folder with
+    broader visibility (e.g. ``organization``) when ``scope="restricted"`` is
+    requested unless ``allow_broader_existing_scope=True``.
     """
     cleaned = [s.strip() for s in segments if s and s.strip()]
     if not cleaned:
-        raise ValueError("segments must contain at least one folder name")
+        raise ValueError(
+            "segments must contain at least one folder name (for items directly in Looker's "
+            "root folder, pass a target folder name or --root-folder)."
+        )
 
     folders = list(existing_folders) if existing_folders is not None else list_all_folders(client)
     index = _index_folders(folders)
@@ -80,6 +87,19 @@ def ensure_folder_path(
             found = client.json("POST", "/api/v1/folders", body=body, ok_codes=(200, 201))
             folders.append(found)
             index = _index_folders(folders)
+        else:
+            existing_scope = str(found.get("scope") or "").lower()
+            if (
+                scope.lower() == "restricted"
+                and existing_scope
+                and existing_scope != "restricted"
+                and not allow_broader_existing_scope
+            ):
+                raise RuntimeError(
+                    f"Existing Omni folder {found.get('path') or seg!r} has scope={existing_scope!r}, "
+                    "which is broader than requested scope='restricted'. Pass allow_broader_existing_scope=True "
+                    "or choose a restricted root folder."
+                )
         current = found
         parent_id = str(found["id"])
         parent_path_lower = (found.get("path") or "").strip("/").lower() or None

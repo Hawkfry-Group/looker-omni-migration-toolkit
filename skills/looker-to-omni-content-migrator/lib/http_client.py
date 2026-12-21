@@ -1,4 +1,4 @@
-"""Stdlib HTTP client with automatic HTTP 429 backoff and API auth helpers.
+"""Stdlib HTTP client with automatic HTTP 429 backoff, safe retries, and API auth helpers.
 
 Credentials are read from environment variables and never logged or written to disk.
 """
@@ -15,12 +15,31 @@ from dataclasses import dataclass
 from typing import Any
 
 
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
+
+
 @dataclass(frozen=True)
 class RetryConfig:
     max_attempts: int = 5
     base_backoff_seconds: float = 15.0
     pace_seconds: float = 0.4
     timeout_seconds: float = 120.0
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization headers if a redirect ever crosses hosts or schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_parts = urllib.parse.urlsplit(req.full_url)
+            new_parts = urllib.parse.urlsplit(new_req.full_url)
+            if (old_parts.scheme, old_parts.netloc) != (new_parts.scheme, new_parts.netloc):
+                new_req.remove_header("Authorization")
+        return new_req
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def request_raw(
@@ -33,8 +52,14 @@ def request_raw(
     binary: bool = False,
     retry: RetryConfig | None = None,
 ) -> tuple[int, bytes | str]:
-    """Execute an HTTP request with automatic retry on HTTP 429 and transient 5xx."""
+    """Execute an HTTP request with HTTP 429 backoff and safe retries for idempotent calls.
+
+    Non-idempotent POST requests are NEVER retried on 5xx or transport errors after
+    submission to avoid creating duplicate documents or folders.
+    """
     cfg = retry or RetryConfig()
+    verb = method.upper()
+    is_idempotent = verb in IDEMPOTENT_METHODS
     hdrs = dict(headers or {})
     data: bytes | None = None
     if body is not None and form_data is not None:
@@ -51,9 +76,9 @@ def request_raw(
     for attempt in range(cfg.max_attempts):
         if cfg.pace_seconds > 0 and attempt == 0:
             time.sleep(cfg.pace_seconds)
-        req = urllib.request.Request(url, data=data, method=method.upper(), headers=hdrs)
+        req = urllib.request.Request(url, data=data, method=verb, headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=cfg.timeout_seconds) as resp:
+            with _OPENER.open(req, timeout=cfg.timeout_seconds) as resp:
                 raw = resp.read()
                 return resp.status, (raw if binary else raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
@@ -64,10 +89,15 @@ def request_raw(
                 wait = float(retry_after) if (retry_after and retry_after.isdigit()) else cfg.base_backoff_seconds * (attempt + 1)
                 time.sleep(wait)
                 continue
-            if exc.code in (502, 503, 504) and attempt < cfg.max_attempts - 1:
+            if is_idempotent and exc.code in (502, 503, 504) and attempt < cfg.max_attempts - 1:
                 time.sleep(2.0 * (attempt + 1))
                 continue
             return last_code, (last_payload if binary else last_payload.decode("utf-8", "replace"))
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError):
+            if is_idempotent and attempt < cfg.max_attempts - 1:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
     return last_code, (last_payload if binary else last_payload.decode("utf-8", "replace"))
 
 

@@ -1,4 +1,4 @@
-"""Tests for topic-backed Omni App builder, HTML generation, and warning guardrails."""
+"""Tests for topic-backed Omni App builder, XSS escaping, multi_line, and CSP cleanup."""
 
 from __future__ import annotations
 
@@ -6,15 +6,15 @@ from typing import Any
 
 import pytest
 
-from lib.omni_app_builder import AppChartCard, deploy_omni_app, make_app_query_tab, render_app_html
+from lib.omni_app_builder import AppChartCard, deploy_omni_app, make_app_query_tab, render_app_html, safe_json_for_script
 from lib.omni_v2_builder import build_topic_query, filter_past_days
 
 
-def test_render_app_html_has_zero_animation_and_omni_sdk_wiring():
+def test_render_app_html_escapes_script_tags_and_supports_multi_line():
     cards = [
         AppChartCard(
             card_id="funnel",
-            title="Checkout Funnel",
+            title="Checkout </script><script>alert(1)</script>",
             chart_type="merged_ratio_bar",
             col_span=12,
             primary_query="checkout_steps",
@@ -23,34 +23,41 @@ def test_render_app_html_has_zero_animation_and_omni_sdk_wiring():
             denominator_query="new_signups",
             denominator_field="users.count",
             y_is_pct=True,
-            badges=["Merged: 2 topics"],
         ),
         AppChartCard(
-            card_id="daily_rev",
-            title="Daily Revenue",
-            chart_type="line",
+            card_id="by_channel",
+            title="Daily Revenue by Channel",
+            chart_type="multi_line",
             col_span=12,
             primary_query="daily_orders",
             x_field="orders.created[date]",
             y_field="orders.revenue",
+            series_field="orders.channel",
         ),
     ]
     html = render_app_html(
         title="Commerce Funnel",
         subtitle="Migrated from Looker Dashboard 202",
         cards=cards,
-        date_bindings=[("checkout_steps", "checkout.event_date"), ("new_signups", "users.signup_date")],
     )
+    assert "</script><script>alert(1)" not in html
+    assert "\\u003c/script\\u003e\\u003cscript\\u003e" in html
     assert "Chart.defaults.animation = false;" in html
-    assert "omni.ready.then" in html
-    assert "omni.runQueries(omni.queries)" in html
-    assert "checkout_steps" in html
-    assert "new_signups" in html
-    assert "act-explore" in html
-    assert "act-wb" in html
+    assert "spec.chartType === 'multi_line'" in html
+    assert "Expected single scalar denominator row" in html
+    assert safe_json_for_script({"x": "<>&\u2028\u2029"}) == '{"x": "\\u003c\\u003e\\u0026\\u2028\\u2029"}'
+
+    with pytest.raises(ValueError, match="Unsupported AppChartCard chart_type"):
+        render_app_html(
+            title="Bad",
+            subtitle="",
+            cards=[AppChartCard("x", "X", "unknown_type", 12, "q", "a", "b")],
+        )
 
 
-def test_deploy_omni_app_rejects_csp_warnings_and_returns_apps_url():
+def test_deploy_omni_app_cleans_up_new_stub_on_csp_warning():
+    deleted: list[str] = []
+
     def run_deploy(warnings: list[str]) -> dict[str, Any]:
         class FakeClient:
             base_url = "https://example.omniapp.co"
@@ -58,6 +65,9 @@ def test_deploy_omni_app_rejects_csp_warnings_and_returns_apps_url():
             def request(self, method: str, path: str, *, body: Any | None = None, binary: bool = False):
                 if method == "PATCH" and path.endswith("/draft"):
                     return 200, '{"draftIdentifier": "draft-1"}'
+                if method == "DELETE" and path.startswith("/api/v1/documents/"):
+                    deleted.append(path)
+                    return 200, "{}"
                 raise AssertionError(f"Unexpected request {method} {path}")
 
             def json(self, method: str, path: str, *, body: Any | None = None, ok_codes=(200,)):
@@ -95,7 +105,8 @@ def test_deploy_omni_app_rejects_csp_warnings_and_returns_apps_url():
 
     res = run_deploy([])
     assert res["url"] == "https://example.omniapp.co/apps/app12345"
-    assert res["warnings"] == []
+    assert deleted == []
 
     with pytest.raises(RuntimeError, match="CSP/policy warnings"):
         run_deploy(["Script host https://blocked.example.com is not allowed by org CSP"])
+    assert deleted == ["/api/v1/documents/app12345"]

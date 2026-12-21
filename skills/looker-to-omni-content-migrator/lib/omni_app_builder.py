@@ -7,8 +7,9 @@ join or divide the results client-side in JavaScript.
 
 Key production invariants enforced here:
   - ``Chart.defaults.animation = false`` so headless PNG exports capture full marks.
+  - Inline JSON inside ``<script>`` escapes ``<``, ``>``, ``&``, U+2028, and U+2029.
   - ``PUT /api/v2/documents/{id}/draft/{draftId}/app`` rejects on non-empty ``warnings``
-    (CSP host policy or disabled capability mismatches).
+    and cleans up newly created stub apps so no orphan document is left behind.
   - Canonical browser URL for Apps is ``/apps/<identifier>``, NOT ``/dashboards/<identifier>``.
   - ``onData`` callbacks only render and never trigger ``setFilter`` or ``runQueries``.
 """
@@ -23,10 +24,19 @@ from typing import Any
 from lib.http_client import OmniClient
 from lib.omni_v2_builder import validate_v2_envelope
 from lib.router import canonical_url
-from lib.workbook_model import WorkbookFieldSpec, apply_workbook_extensions, open_or_reuse_main_draft
+from lib.workbook_model import WorkbookFieldSpec, apply_workbook_extensions, open_main_draft
 
 
 DEFAULT_CHARTJS_CDN = "https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"
+SUPPORTED_APP_CHART_TYPES = frozenset({
+    "line",
+    "bar",
+    "multi_line",
+    "stacked_pct_bar",
+    "merged_ratio_bar",
+    "merged_ratio_line",
+    "merged_daily_multi_line",
+})
 
 
 @dataclass(frozen=True)
@@ -35,7 +45,7 @@ class AppChartCard:
 
     card_id: str
     title: str
-    chart_type: str  # "line", "bar", "stacked_pct_bar", "multi_line", "merged_ratio_bar", "merged_ratio_line", "merged_daily_multi_line"
+    chart_type: str  # One of SUPPORTED_APP_CHART_TYPES
     col_span: int  # Out of 24 grid columns (e.g. 8 or 12)
     primary_query: str
     x_field: str
@@ -52,6 +62,18 @@ class AppChartCard:
     join_denom_x_field: str | None = None
     line_color: str = "#1A73E8"
     badges: list[str] = field(default_factory=list)
+
+
+def safe_json_for_script(value: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML ``<script>`` tag."""
+    raw = json.dumps(value)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def make_app_query_tab(name: str, topic_name: str, query: dict[str, Any]) -> dict[str, Any]:
@@ -80,7 +102,16 @@ def render_app_html(
     date_bindings: list[tuple[str, str]] | None = None,
     chartjs_url: str = DEFAULT_CHARTJS_CDN,
 ) -> str:
-    """Generate a clean, theme-aware, zero-animation Omni App HTML bundle."""
+    """Generate a clean, XSS-safe, theme-aware, zero-animation Omni App HTML bundle."""
+    for c in cards:
+        if c.chart_type not in SUPPORTED_APP_CHART_TYPES:
+            raise ValueError(f"Unsupported AppChartCard chart_type {c.chart_type!r}; expected one of {sorted(SUPPORTED_APP_CHART_TYPES)}")
+        if c.chart_type in ("multi_line", "stacked_pct_bar", "merged_daily_multi_line") and not c.series_field:
+            raise ValueError(f"Card {c.card_id!r} ({c.chart_type}) requires series_field")
+        if c.chart_type in ("merged_ratio_bar", "merged_ratio_line", "merged_daily_multi_line"):
+            if not c.denominator_query or not c.denominator_field:
+                raise ValueError(f"Card {c.card_id!r} ({c.chart_type}) requires denominator_query and denominator_field")
+
     safe_title = html_lib.escape(title)
     safe_sub = html_lib.escape(subtitle)
     cards_spec = [
@@ -122,8 +153,8 @@ def render_app_html(
             f"</section>"
         )
 
-    date_bind_json = json.dumps([[q, f] for (q, f) in (date_bindings or [])])
-    cards_json = json.dumps(cards_spec)
+    date_bind_json = safe_json_for_script([[q, f] for (q, f) in (date_bindings or [])])
+    cards_json = safe_json_for_script(cards_spec)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -234,17 +265,27 @@ def render_app_html(
     const s = String(v).trim();
     return /^\\d{{4}}-\\d{{2}}-\\d{{2}}/.test(s) ? s.slice(0, 10) : s;
   }};
+  const clearChart = (id) => {{
+    if (charts[id]) {{
+      charts[id].destroy();
+      delete charts[id];
+    }}
+  }};
   const setState = (id, msg, err) => {{
     const el = document.getElementById('s-' + id);
     if (!el) return;
+    if (msg) clearChart(id);
     el.className = msg ? ('card-state' + (err ? ' err' : '')) : 'card-state hidden';
     el.textContent = msg || '';
   }};
   const draw = (id, cfg) => {{
-    if (!window.Chart) return;
+    if (!window.Chart) {{
+      setState(id, 'Chart library failed to load (check org CSP allowlist)', true);
+      return;
+    }}
     const ctx = document.getElementById('c-' + id);
     if (!ctx) return;
-    if (charts[id]) charts[id].destroy();
+    clearChart(id);
     charts[id] = new Chart(ctx, cfg);
   }};
 
@@ -269,7 +310,9 @@ def render_app_html(
     const fmtTick = (val) => spec.yIsPct ? (Number(val) * 100).toFixed(spec.yDigits) + '%' : Number(val).toFixed(spec.yDigits);
 
     if (spec.chartType === 'merged_ratio_bar' || spec.chartType === 'merged_ratio_line') {{
-      const denom = r2 && r2.rows && r2.rows[0] ? num(r2.rows[0][spec.denominatorField]) : null;
+      const dRows = (r2 && r2.rows) ? r2.rows : [];
+      if (dRows.length !== 1) return setState(spec.cardId, 'Expected single scalar denominator row (got ' + dRows.length + ')', true);
+      const denom = num(dRows[0][spec.denominatorField]);
       if (!denom) return setState(spec.cardId, 'Zero denominator', false);
       const labels = rows.map(r => String(r[spec.xField] ?? ''));
       const vals = rows.map(r => {{ const v = num(r[spec.yField]); return v !== null ? v / denom : null; }});
@@ -294,6 +337,30 @@ def render_app_html(
         const v = num(row[spec.yField]);
         if (!grid[sk]) grid[sk] = {{}};
         grid[sk][xk] = (v !== null && den) ? v / den : null;
+      }}
+      draw(spec.cardId, {{
+        type: 'line',
+        data: {{
+          labels: xs,
+          datasets: seriesNames.map((sk, idx) => ({{
+            label: sk, data: xs.map(x => grid[sk][x] ?? null),
+            borderColor: PALETTE[idx % PALETTE.length], backgroundColor: PALETTE[idx % PALETTE.length], spanGaps: false
+          }}))
+        }},
+        options: {{ responsive: true, maintainAspectRatio: false, plugins: {{ legend: {{ position: 'bottom' }} }}, scales: {{ y: {{ beginAtZero: true, ticks: {{ callback: fmtTick }} }} }} }}
+      }});
+      return;
+    }}
+
+    if (spec.chartType === 'multi_line' && spec.seriesField) {{
+      const xs = Array.from(new Set(rows.map(r => String(r[spec.xField] ?? ''))));
+      const seriesNames = Array.from(new Set(rows.map(r => String(r[spec.seriesField] ?? '∅')))).sort();
+      const grid = {{}};
+      for (const row of rows) {{
+        const xk = String(row[spec.xField] ?? '');
+        const sk = String(row[spec.seriesField] ?? '∅');
+        if (!grid[sk]) grid[sk] = {{}};
+        grid[sk][xk] = num(row[spec.yField]);
       }}
       draw(spec.cardId, {{
         type: 'line',
@@ -406,6 +473,7 @@ def deploy_omni_app(
     app_settings: dict[str, Any] | None = None,
     workbook_extensions: list[WorkbookFieldSpec] | None = None,
     existing_identifier: str | None = None,
+    existing_draft_id: str | None = None,
     strict_warnings: bool = True,
 ) -> dict[str, Any]:
     """Create or update a strictly topic-backed Omni App via draft -> workbook YAML -> PUT app -> publish."""
@@ -415,6 +483,7 @@ def deploy_omni_app(
         raise ValueError("Invalid Omni App payload:\n  - " + "\n  - ".join(errors))
 
     settings = dict(app_settings or {"allowDownloads": True, "allowClipboard": True})
+    created_new = existing_identifier is None
 
     if existing_identifier:
         doc_id = existing_identifier
@@ -434,32 +503,47 @@ def deploy_omni_app(
         )
         doc_id = str(created["identifier"])
 
-    draft_id, wb_model_id = open_or_reuse_main_draft(client, doc_id, summary=f"Update Omni App {name}")
+    try:
+        draft_id, wb_model_id = open_main_draft(
+            client,
+            doc_id,
+            summary=f"Update Omni App {name}",
+            existing_draft_id=existing_draft_id,
+        )
 
-    if workbook_extensions:
-        apply_workbook_extensions(client, wb_model_id, shared_model_id, workbook_extensions)
+        if workbook_extensions:
+            apply_workbook_extensions(client, wb_model_id, shared_model_id, workbook_extensions)
 
-    client.json(
-        "PATCH",
-        f"/api/v2/documents/{doc_id}/draft/{draft_id}",
-        body={
-            "name": name,
-            "description": description,
-            "summary": f"Attach {len(tab_order)} governed topic tabs to {name}",
-            "queryPresentations": {"data": tabs, "order": tab_order},
-        },
-    )
+        client.json(
+            "PATCH",
+            f"/api/v2/documents/{doc_id}/draft/{draft_id}",
+            body={
+                "name": name,
+                "description": description,
+                "summary": f"Attach {len(tab_order)} governed topic tabs to {name}",
+                "queryPresentations": {"data": tabs, "order": tab_order},
+            },
+        )
 
-    put_resp = client.json(
-        "PUT",
-        f"/api/v2/documents/{doc_id}/draft/{draft_id}/app",
-        body={"html": app_html, "settings": settings},
-    )
-    warnings = list(put_resp.get("warnings") or [])
-    if strict_warnings and warnings:
-        raise RuntimeError(f"Refusing to publish Omni App {doc_id} due to CSP/policy warnings: {warnings}")
+        put_resp = client.json(
+            "PUT",
+            f"/api/v2/documents/{doc_id}/draft/{draft_id}/app",
+            body={"html": app_html, "settings": settings},
+        )
+        warnings = list(put_resp.get("warnings") or [])
+        if strict_warnings and warnings:
+            raise RuntimeError(f"Refusing to publish Omni App {doc_id} due to CSP/policy warnings: {warnings}")
 
-    client.json("POST", f"/api/v2/documents/{doc_id}/draft/publish")
+        client.json("POST", f"/api/v2/documents/{doc_id}/draft/publish")
+    except Exception:
+        # Clean up newly created stub document so failed deploys do not leave orphans behind
+        if created_new:
+            try:
+                client.request("DELETE", f"/api/v1/documents/{doc_id}")
+            except Exception:
+                pass
+        raise
+
     readback = client.json("GET", f"/api/v2/documents/{doc_id}")
     return {
         "identifier": doc_id,

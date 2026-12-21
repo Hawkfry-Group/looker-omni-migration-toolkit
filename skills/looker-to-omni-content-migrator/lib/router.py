@@ -5,12 +5,14 @@ Routes Looker content to:
   - ``app``: strictly topic-backed Omni App (when cross-explore merged tiles or explicit app override apply)
   - ``look_workbook``: single-tile Omni v2 Dashboard/Workbook for standalone Looks
 
-Mirrors Looker folder paths beneath a configurable root folder (default: ``migration``),
+Mirrors Looker folder paths beneath an optional root folder (e.g. ``migration`` for
+testing/UAT, or ``""`` in production to mirror Looker's folders directly at Omni root),
 stripping Looker's top-level container folder (default: ``Shared``).
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +40,7 @@ def mirror_folder_path(
     root_folder: str = "migration",
     strip_roots: tuple[str, ...] = DEFAULT_STRIP_ROOTS,
 ) -> list[str]:
-    """Build the target Omni folder path rooted under ``root_folder``.
+    """Build the target Omni folder path, optionally rooted under ``root_folder``.
 
     Strips leading Looker system roots (such as ``Shared``), drops empty segments,
     and avoids duplicating ``root_folder`` if already present.
@@ -61,9 +63,7 @@ def count_merged_tiles(ir: dict[str, Any]) -> int:
 
 
 def count_custom_measures_and_dims(ir: dict[str, Any]) -> int:
-    """Count active Looker dynamic custom measures/dimensions across tiles."""
-    import json
-
+    """Count active Looker dynamic custom measures and dimensions across tiles."""
     seen: set[tuple[str, str]] = set()
     queries: list[dict[str, Any]] = []
     if ir.get("source_type") == "looker_look" and ir.get("query"):
@@ -90,10 +90,11 @@ def count_custom_measures_and_dims(ir: dict[str, Any]) -> int:
             if not isinstance(item, dict) or item.get("is_disabled"):
                 continue
             cat = item.get("category")
-            if cat in ("measure", "dimension"):
+            if cat in ("measure", "dimension") or (not cat and (item.get("measure") or item.get("dimension"))):
+                kind = str(cat or ("measure" if item.get("measure") else "dimension"))
                 name = str(item.get("measure") or item.get("dimension") or item.get("label") or "")
                 if name:
-                    seen.add((cat, name))
+                    seen.add((kind, name))
     return len(seen)
 
 

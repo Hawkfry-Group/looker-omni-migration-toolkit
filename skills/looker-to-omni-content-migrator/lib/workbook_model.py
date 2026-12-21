@@ -2,12 +2,13 @@
 
 Dashboard-specific custom measures and dimensions belong in the document's
 workbook model, NEVER in the shared semantic model. Omni's ``mode: "combined"``
-requires reading the full resolved topic or view file and pushing back the whole
-file with the new field(s) appended so inherited fields are not marked ignored.
+requires reading the full resolved ``.topic`` file and pushing back the whole
+file with the new field(s) added so inherited fields are not marked ignored.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -25,6 +26,18 @@ class WorkbookFieldSpec:
     yaml_block: str  # 6-space-indented YAML block defining `<field_name>:`
 
 
+def _key_pattern(indent: int, key: str) -> re.Pattern[str]:
+    """Match a YAML mapping key at exact ``indent`` spaces, allowing quotes, empty ``{}``, or trailing comments."""
+    spaces = " " * indent
+    escaped = re.escape(key)
+    return re.compile(rf"^{spaces}(?:{escaped}|'{escaped}'|\"{escaped}\"):\s*(?:\{{\s*\}})?\s*(?:#.*)?$")
+
+
+def _any_key_at(indent: int) -> re.Pattern[str]:
+    spaces = " " * indent
+    return re.compile(rf"^{spaces}(?:[A-Za-z0-9_.-]+|'[^']+'|\"[^\"]+\"):\s*")
+
+
 def inject_field_into_topic_yaml(
     yaml_text: str,
     *,
@@ -32,10 +45,13 @@ def inject_field_into_topic_yaml(
     section: str,
     field_name: str,
     field_block: str,
+    replace_existing: bool = True,
 ) -> str:
-    """Idempotently inject a dimension or measure into a topic YAML's ``views:`` block.
+    """Inject or update a dimension or measure inside a ``.topic`` file's ``views:`` block.
 
     Preserves all existing lines, comments, and formatting from ``--mode combined``.
+    When ``replace_existing=True`` (default), an existing definition of ``field_name``
+    is replaced cleanly instead of silently keeping stale logic.
     """
     if section not in ("dimensions", "measures"):
         raise ValueError(f"section must be 'dimensions' or 'measures', got {section!r}")
@@ -45,8 +61,9 @@ def inject_field_into_topic_yaml(
     if not block_lines:
         raise ValueError("field_block must not be empty")
 
-    # Find top-level `views:` block
-    views_idx = next((i for i, ln in enumerate(lines) if re.match(r"^views:\s*$", ln)), None)
+    # Find top-level `views:` block (including `views: {}` or trailing comment)
+    views_re = _key_pattern(0, "views")
+    views_idx = next((i for i, ln in enumerate(lines) if views_re.match(ln)), None)
     if views_idx is None:
         return (
             yaml_text.rstrip()
@@ -54,8 +71,12 @@ def inject_field_into_topic_yaml(
             + "\n".join(block_lines)
             + "\n"
         )
+    if re.search(r":\s*\{\s*\}", lines[views_idx]):
+        lines[views_idx] = "views:"
 
-    # Locate `<view_name>:` under `views:` (2-space indent) and its end index
+    # Locate `<view_name>:` under `views:` (2-space indent) and its span
+    view_re = _key_pattern(2, view_name)
+    any_view_re = _any_key_at(2)
     view_idx: int | None = None
     view_end = len(lines)
     views_end = len(lines)
@@ -66,60 +87,92 @@ def inject_field_into_topic_yaml(
             if view_idx is not None:
                 view_end = i
             break
-        if re.match(rf"^  {re.escape(view_name)}:\s*$", ln):
+        if view_re.match(ln):
             view_idx = i
             continue
-        if view_idx is not None and re.match(r"^  [A-Za-z0-9_]+:\s*$", ln):
+        if view_idx is not None and any_view_re.match(ln):
             view_end = i
             break
 
     if view_idx is None:
         insert = ["", f"  {view_name}:", f"    {section}:"] + block_lines
         return "\n".join(lines[:views_end] + insert + lines[views_end:]) + "\n"
+    if re.search(r":\s*\{\s*\}", lines[view_idx]):
+        lines[view_idx] = f"  {view_name}:"
 
-    # Check if field_name already exists inside this view's target section (6-space indent)
+    # Locate `    <section>:` inside view_idx..view_end
+    sec_re = _key_pattern(4, section)
+    any_sec_re = _any_key_at(4)
     sec_idx: int | None = None
     sec_end = view_end
     for i in range(view_idx + 1, view_end):
         ln = lines[i]
-        if re.match(rf"^    {re.escape(section)}:\s*$", ln):
+        if sec_re.match(ln):
             sec_idx = i
             continue
-        if sec_idx is not None and re.match(r"^    [A-Za-z0-9_]+:\s*$", ln):
+        if sec_idx is not None and any_sec_re.match(ln):
             sec_end = i
             break
 
-    if sec_idx is not None:
-        for i in range(sec_idx + 1, sec_end):
-            if re.match(rf"^      {re.escape(field_name)}:\s*$", lines[i]):
-                return yaml_text
-        return "\n".join(lines[: sec_idx + 1] + block_lines + lines[sec_idx + 1 :]) + "\n"
+    if sec_idx is None:
+        insert = ["", f"    {section}:"] + block_lines
+        return "\n".join(lines[:view_end] + insert + lines[view_end:]) + "\n"
+    if re.search(r":\s*\{\s*\}", lines[sec_idx]):
+        lines[sec_idx] = f"    {section}:"
 
-    insert = ["", f"    {section}:"] + block_lines
-    return "\n".join(lines[:view_end] + insert + lines[view_end:]) + "\n"
+    # Locate existing `      <field_name>:` inside sec_idx..sec_end
+    field_re = _key_pattern(6, field_name)
+    any_field_re = _any_key_at(6)
+    existing_start: int | None = None
+    existing_end = sec_end
+    for i in range(sec_idx + 1, sec_end):
+        ln = lines[i]
+        if existing_start is None and field_re.match(ln):
+            existing_start = i
+            continue
+        if existing_start is not None and any_field_re.match(ln):
+            existing_end = i
+            break
+
+    if existing_start is not None:
+        if not replace_existing:
+            return yaml_text
+        # Preserve any trailing blank line immediately before the next sibling field
+        while existing_end > existing_start + 1 and lines[existing_end - 1].strip() == "":
+            existing_end -= 1
+        return "\n".join(lines[:existing_start] + block_lines + lines[existing_end:]) + "\n"
+
+    return "\n".join(lines[: sec_idx + 1] + block_lines + lines[sec_idx + 1 :]) + "\n"
 
 
-def open_or_reuse_main_draft(
+def open_main_draft(
     client: OmniClient,
     doc_id: str,
     *,
     summary: str = "Open draft for content migration update",
+    existing_draft_id: str | None = None,
 ) -> tuple[str, str]:
-    """Open the document's main draft (reusing an open one on 409) and return ``(draft_id, workbook_model_id)``.
+    """Open a fresh main draft (or inspect an explicitly provided ``existing_draft_id``).
 
-    Always reads ``workbookModelId`` fresh from the draft; never reuses a cached ID.
+    Refuses to silently hijack an unknown open draft on HTTP 409 because that draft
+    could belong to another editor or branch. Pass ``existing_draft_id`` explicitly
+    only when intentionally continuing your own draft. Always reads ``workbookModelId``
+    fresh from the draft.
     """
-    code, txt = client.request("PATCH", f"/api/v2/documents/{doc_id}/draft", body={"summary": summary})
-    if code == 200:
-        draft_id = str(json_loads(txt)["draftIdentifier"])
-    elif code == 409:
-        drafts_resp = client.json("GET", f"/api/v1/documents/{doc_id}/drafts")
-        dlist = drafts_resp if isinstance(drafts_resp, list) else (drafts_resp.get("drafts") or drafts_resp.get("records") or [])
-        if not dlist:
-            raise RuntimeError(f"Draft conflict (409) on {doc_id}, but list-drafts returned none.")
-        draft_id = str(dlist[0].get("identifier") or dlist[0].get("draftIdentifier"))
+    if existing_draft_id:
+        draft_id = existing_draft_id
     else:
-        raise RuntimeError(f"Failed to open draft on {doc_id} (HTTP {code}): {str(txt)[:500]}")
+        code, txt = client.request("PATCH", f"/api/v2/documents/{doc_id}/draft", body={"summary": summary})
+        if code == 200:
+            draft_id = str(json.loads(txt if isinstance(txt, str) else txt.decode("utf-8"))["draftIdentifier"])
+        elif code == 409:
+            raise RuntimeError(
+                f"Document {doc_id} already has an open draft (HTTP 409): {str(txt)[:400]}. "
+                "Refusing to overwrite or publish an unowned draft automatically. Inspect the open "
+                "draft first and pass existing_draft_id explicitly only if you own it."
+            )
+        else:
+            raise RuntimeError(f"Failed to open draft on {doc_id} (HTTP {code}): {str(txt)[:500]}")
 
     draft_state = client.json("GET", f"/api/v2/documents/{doc_id}/draft/{draft_id}")
     wb_model_id = str(draft_state["workbookModelId"])
@@ -132,7 +185,7 @@ def apply_workbook_extensions(
     shared_model_id: str,
     specs: list[WorkbookFieldSpec],
 ) -> dict[str, str]:
-    """Apply workbook-scoped field extensions using ``mode: "combined"``.
+    """Apply workbook-scoped field extensions to ``.topic`` files using ``mode: "combined"``.
 
     Refuses to write if ``workbook_model_id == shared_model_id`` so the shared
     semantic model can never be mutated accidentally.
@@ -142,6 +195,8 @@ def apply_workbook_extensions(
 
     by_file: dict[str, list[WorkbookFieldSpec]] = {}
     for spec in specs:
+        if not spec.topic_file.endswith(".topic"):
+            raise ValueError(f"Workbook topic injection requires a .topic file path, got {spec.topic_file!r}")
         by_file.setdefault(spec.topic_file, []).append(spec)
 
     written: dict[str, str] = {}
@@ -170,9 +225,3 @@ def apply_workbook_extensions(
         )
         written[topic_file] = updated
     return written
-
-
-def json_loads(payload: bytes | str) -> Any:
-    import json
-
-    return json.loads(payload.decode("utf-8") if isinstance(payload, bytes) else payload)
