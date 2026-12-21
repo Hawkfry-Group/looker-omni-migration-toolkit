@@ -6,7 +6,7 @@ A stdlib-first Python toolkit and agent skill for migrating Looker Dashboards an
 
 - **Phase A (`capture`):** Extracts Looker Dashboard/Look IR, resolves merged queries, executes every tile query on a fixed closed date window, checks Looker System Activity for downstream dashboards referencing standalone Looks, downloads Looker PNG baselines, and locks the contract directory read-only (`0444`/`0555`).
 - **Routing (`plan`):** Deterministically routes standard dashboards to native Omni v2 Dashboards (`/dashboards/<id>`), dashboards with cross-explore merged tiles to strictly topic-backed Omni Apps (`/apps/<id>`), and standalone Looks to single-tile Omni v2 Dashboards/Workbooks (`/dashboards/<id>`).
-- **Folder Mirroring (`folders`):** Idempotently provisions the source folder tree beneath a configurable root folder (default `migration/`, stripping Looker's `Shared` root) with `scope: "restricted"` by default for safe UAT review.
+- **Folder Mirroring (`folders`):** Idempotently provisions Looker's folder tree (stripping Looker's `Shared` root). Use `--root-folder migration --scope restricted` during testing and UAT to isolate test runs, or `--root-folder ""` for production cutover so folders mirror Looker directly at the Omni root.
 - **Governed Build (`lib/`):**
   - `omni_v2_builder.py`: enforces all 12 required v2 tile query fields, typed Omni filter objects, Layer-compiled chart specs, 24-column grid scaling, explicit per-tile filter maps, and zero raw SQL (`userEditedSQL: ""`).
   - `workbook_model.py`: extends only the document's draft workbook model via `mode: "combined"` whole-file writes, refusing writes if the target model ID equals the shared semantic model ID.

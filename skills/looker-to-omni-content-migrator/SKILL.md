@@ -16,7 +16,7 @@ Migrate Looker Dashboards and standalone Looks into Omni using a three-phase Sof
 - **Strictly topic-backed:** Every tile or Omni App tab must set `topicName`, `table` (the topic's base view name), `join_paths_from_topic_name` equal to `topicName`, and `userEditedSQL: ""`. Never fall back to raw SQL.
 - **Never mutate the shared semantic model:** Dashboard-specific custom measures or dimensions (and numeric sort helpers for string dimensions) go into the document's **workbook model** via draft -> `yaml-get --mode combined` -> whole-file `yaml-create --mode combined` -> publish.
 - **Never mutate Looker:** All Looker API calls are strictly read-only.
-- **Mirrored folders under a safe root:** Strip Looker's top-level container (`Shared`) and place migrated items under `migration / <original path>` with `scope: "restricted"` until reviewed.
+- **Mirrored folders (testing vs production):** Strip Looker's top-level container (`Shared`). During UAT/testing, pass `--root-folder migration --scope restricted` to isolate migrated items safely under `migration / <original path>`. For production cutover, pass `--root-folder ""` to mirror Looker's folder hierarchy directly at the Omni root.
 - **Visual PNG inspection is mandatory:** Always render both Looker and Omni PNGs and inspect them side-by-side. Data parity alone does not catch axis sort order (such as string-sorted numbers), color ramps, overlapping labels, or truncated charts.
 
 ## Routing Rules
@@ -53,8 +53,10 @@ python3 <skill-dir>/scripts/migrate_content.py capture \
 
 ```bash
 python3 <skill-dir>/scripts/migrate_content.py plan --ir ./contracts/dash_101/ir.json
-python3 <skill-dir>/scripts/migrate_content.py folders --ir ./contracts/dash_101/ir.json --dry-run
-python3 <skill-dir>/scripts/migrate_content.py folders --ir ./contracts/dash_101/ir.json --scope restricted
+# UAT / testing (isolated under migration/ with restricted visibility):
+python3 <skill-dir>/scripts/migrate_content.py folders --ir ./contracts/dash_101/ir.json --root-folder migration --scope restricted
+# Production (mirrors Looker folder structure directly at Omni root):
+python3 <skill-dir>/scripts/migrate_content.py folders --ir ./contracts/dash_101/ir.json --root-folder "" --scope organization
 ```
 
 ### 3. Build and Deploy (Using `lib/`)

@@ -9,8 +9,7 @@ Run this review with an independent read-only reviewer (ideally a different mode
 - [ ] Omni Content Validator reports zero query, filter, or document issues under `/<root_folder>`.
 
 ## 2. Folder Structure and Isolation
-- [ ] Content sits under `<root_folder> / <mirrored Looker path>` with Looker's `Shared` root stripped.
-- [ ] UAT folders use `scope: "restricted"` until client review is complete.
+- [ ] Looker's `Shared` root is stripped and the folder hierarchy matches Looker (prefixed under `migration/` with `scope: "restricted"` during UAT/testing, or mirrored directly at the Omni root via `--root-folder ""` for production cutover).
 - [ ] Standalone Looks include a description note listing any downstream Looker dashboards that reference `look.id`.
 
 ## 3. Data Parity

@@ -308,13 +308,14 @@ def run_content_validator(
     root_folder: str = "migration",
     target_identifiers: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Run Omni Content Validator scoped to ``/<root_folder>`` and inspect target documents."""
-    prefix = "/" + root_folder.strip("/")
-    fp_param = urllib.parse.quote(json.dumps([prefix]))
-    data = client.json(
-        "GET",
-        f"/api/v1/models/{shared_model_id}/content-validator?folder_paths={fp_param}&force_full_validation=true",
-    )
+    """Run Omni Content Validator, scoped to ``/<root_folder>`` when a prefix is set."""
+    clean = root_folder.strip("/")
+    if clean:
+        fp_param = urllib.parse.quote(json.dumps(["/" + clean]))
+        url = f"/api/v1/models/{shared_model_id}/content-validator?folder_paths={fp_param}&force_full_validation=true"
+    else:
+        url = f"/api/v1/models/{shared_model_id}/content-validator?force_full_validation=true"
+    data = client.json("GET", url)
     checked: dict[str, Any] = {}
     for entry in data.get("content") or []:
         eid = str(entry.get("identifier") or entry.get("document_identifier") or entry.get("id") or "")

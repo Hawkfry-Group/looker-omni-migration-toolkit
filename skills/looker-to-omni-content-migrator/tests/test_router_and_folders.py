@@ -49,6 +49,8 @@ def test_mirror_folder_path_strips_shared_and_prepends_root():
     ]
     assert mirror_folder_path(["migration", "Commerce"]) == ["migration", "Commerce"]
     assert mirror_folder_path(["All Folders", "Shared", "Ops"]) == ["migration", "Ops"]
+    # Production mode: empty root_folder mirrors Looker hierarchy directly at Omni root
+    assert mirror_folder_path(["Shared", "Commerce", "Revenue"], root_folder="") == ["Commerce", "Revenue"]
 
 
 def test_route_standard_dashboard_to_native_v2():

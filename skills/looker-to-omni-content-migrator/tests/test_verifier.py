@@ -105,6 +105,10 @@ def test_check_governance_readback_catches_raw_sql_and_wrong_folder():
     ok = check_governance_readback(good_doc, folder_path="migration/commerce/revenue")
     assert ok["pass"] is True
 
+    # Production mode: empty expected_root_prefix mirrors Looker hierarchy directly
+    ok_prod = check_governance_readback(good_doc, folder_path="commerce/revenue", expected_root_prefix="")
+    assert ok_prod["pass"] is True
+
     bad_doc = {
         "queryPresentations": {
             "data": {

@@ -115,7 +115,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 }
 
     report: dict[str, dict] = {"governance": {}, "queries": {}, "renders": {}}
-    root_prefix = args.root_folder.strip("/") + "/"
+    root_clean = args.root_folder.strip("/")
+    root_prefix = (root_clean + "/") if root_clean else ""
     doc_ids: set[str] = set()
 
     for key, item in manifest.items():
@@ -191,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--dashboard", help="Looker dashboard ID")
     cap.add_argument("--look", help="Looker Look ID")
     cap.add_argument("--window", required=True, help="Fixed closed Looker date range, e.g. '2026/01/01 to 2026/01/08'")
-    cap.add_argument("--root-folder", default="migration", help="Target Omni root folder (default: migration)")
+    cap.add_argument("--root-folder", default="migration", help="Optional UAT/testing root prefix (default: migration); pass '' in production to mirror Looker folders directly")
     cap.add_argument("--output", required=True, help="Output directory for contract artifacts")
     cap.add_argument("--no-png", action="store_true", help="Skip Looker PNG capture")
     cap.add_argument("--no-lock", action="store_true", help="Do not chmod contract files read-only")
@@ -199,13 +200,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     pln = sub.add_parser("plan", help="Route a captured IR JSON to Dashboard, Omni App, or Look Workbook")
     pln.add_argument("--ir", required=True, help="Path to captured ir.json")
-    pln.add_argument("--root-folder", default="migration", help="Target Omni root folder (default: migration)")
+    pln.add_argument("--root-folder", default="migration", help="Optional UAT/testing root prefix (default: migration); pass '' in production to mirror Looker folders directly")
     pln.add_argument("--force-mode", choices=["dashboard", "app", "look_workbook"], help="Override automatic mode selection")
     pln.set_defaults(func=cmd_plan)
 
     fld = sub.add_parser("folders", help="Provision mirrored Omni folder hierarchy under the root folder")
     fld.add_argument("--ir", required=True, help="Path to captured ir.json")
-    fld.add_argument("--root-folder", default="migration", help="Target Omni root folder (default: migration)")
+    fld.add_argument("--root-folder", default="migration", help="Optional UAT/testing root prefix (default: migration); pass '' in production to mirror Looker folders directly")
     fld.add_argument("--scope", default="restricted", choices=["restricted", "organization"], help="Folder visibility scope")
     fld.add_argument("--dry-run", action="store_true", help="Print target path without calling Omni API")
     fld.set_defaults(func=cmd_folders)
@@ -214,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--manifest", required=True, help="Path to deployment manifest.json")
     ver.add_argument("--output", required=True, help="Directory for verification report and rendered PNGs")
     ver.add_argument("--model-id", help="Shared Omni model UUID for Content Validator")
-    ver.add_argument("--root-folder", default="migration", help="Expected Omni root folder prefix (default: migration)")
+    ver.add_argument("--root-folder", default="migration", help="Expected root folder prefix for UAT/testing (default: migration); pass '' for production")
     ver.add_argument("--window-start", help="Optional ISO start date (inclusive) for parity execution")
     ver.add_argument("--window-end", help="Optional ISO end date (exclusive) for parity execution")
     ver.add_argument("--no-png", action="store_true", help="Skip headless Omni PNG renders")
