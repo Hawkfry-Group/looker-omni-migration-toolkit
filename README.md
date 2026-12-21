@@ -105,6 +105,7 @@ The symlinks and the `migration/` folder (your scope CSV and generated Omni file
 | `/materialization-review` | Decides which joins to pre-materialize in the warehouse and which to keep lazy, then suggests an Omni topic structure |
 | `/sankey-diagram` | Dashboard → Explore → View lineage, with priority filters, LookML vs UGC toggles and an explore ranking |
 | `looker-to-omni-migrator` | Converts LookML views and explores into Omni views, query views, topics and relationships, scoped by a CSV, with a review report per view |
+| `looker-to-omni-content-migrator` | Migrates Looker dashboards and Looks into strictly topic-backed Omni v2 Dashboards or topic-backed Omni Apps under a mirrored `migration/` folder tree, with locked golden contracts, workbook-scoped custom fields, cell-by-cell parity checks, and headless PNG renders |
 
 ### Migrating Views and Explores
 
@@ -121,6 +122,21 @@ python skills/looker-to-omni-migrator/scripts/migrate.py --view users --phase 0 
 ```
 
 See the [skill README](skills/looker-to-omni-migrator/README.md) for scope rules, flags and limitations.
+
+### Migrating Dashboards and Looks (Content Migrator v1)
+
+`looker-to-omni-content-migrator` moves Looker dashboards and standalone Looks onto migrated Omni topics using a three-phase workflow (locked Looker golden capture, governed v2 Dashboard or Omni App deployment under a mirrored `migration/` folder tree, and deterministic parity plus headless PNG verification). It uses Python 3.9+ standard library only:
+
+```bash
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py capture \
+  --dashboard 101 --window "2026/01/01 to 2026/01/08" --output ./contracts/dash_101
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py plan \
+  --ir ./contracts/dash_101/ir.json
+python3 skills/looker-to-omni-content-migrator/scripts/migrate_content.py folders \
+  --ir ./contracts/dash_101/ir.json --dry-run
+```
+
+See the [content migrator README](skills/looker-to-omni-content-migrator/README.md) for routing rules, workbook-model extensions, and verification checks.
 
 ### Agents
 

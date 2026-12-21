@@ -1,7 +1,7 @@
 {
   "name": "looker-omni-migration",
   "version": "0.1.0",
-  "description": "Plan a Looker to Omni migration before you move a single explore. Skills that map LookML explores and joins as a risk-scored ERD, trace dashboard to explore to view lineage, and decide which joins to materialize in the warehouse, convert LookML views and explores into Omni model files, plus a Looker System Activity query for sizing and finding UGC dashboards.",
+  "description": "Plan and execute a Looker to Omni migration. Skills that map LookML explores and joins as a risk-scored ERD, trace dashboard to explore to view lineage, decide which joins to materialize in the warehouse, convert LookML views and explores into Omni model files, migrate Looker dashboards and Looks into strictly topic-backed Omni v2 Dashboards and Omni Apps, plus a Looker System Activity query for sizing and finding UGC dashboards.",
   "author": {
     "name": "Hawkfry",
     "url": "https://hawkfry.com"
@@ -9,5 +9,5 @@
   "homepage": "https://hawkfry-group.github.io/looker-omni-migration-toolkit/",
   "repository": "https://github.com/Hawkfry-Group/looker-omni-migration-toolkit",
   "license": "Apache-2.0",
-  "keywords": ["looker", "lookml", "omni", "looker-migration", "bi-migration", "semantic-layer", "erd", "data-lineage", "materialization"]
+  "keywords": ["looker", "lookml", "omni", "looker-migration", "bi-migration", "semantic-layer", "erd", "data-lineage", "materialization", "dashboards", "omni-apps"]
 }

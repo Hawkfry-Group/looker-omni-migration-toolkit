@@ -5,20 +5,20 @@
     "url": "https://hawkfry.com"
   },
   "metadata": {
-    "description": "Open source Claude Code skills for planning a Looker to Omni migration: explore ERDs, dashboard lineage, materialization review and a LookML to Omni converter.",
+    "description": "Open source Claude Code skills for planning and executing a Looker to Omni migration: explore ERDs, dashboard lineage, materialization review, LookML to Omni model converter, and Looker to Omni content migrator.",
     "version": "0.1.0"
   },
   "plugins": [
     {
       "name": "looker-omni-migration",
       "source": "./",
-      "description": "Plan a Looker to Omni migration before you move a single explore. Risk-scored LookML explore ERDs, dashboard to explore to view lineage, warehouse materialization review, a converter from LookML views and explores to Omni model files, and a Looker System Activity query for sizing and finding UGC dashboards.",
+      "description": "Plan and execute a Looker to Omni migration. Risk-scored LookML explore ERDs, dashboard to explore to view lineage, warehouse materialization review, a converter from LookML views and explores to Omni model files, a topic-backed content migrator for dashboards, Looks and Omni Apps, and a Looker System Activity query for sizing and finding UGC dashboards.",
       "version": "0.1.0",
       "author": {
         "name": "Hawkfry"
       },
       "license": "Apache-2.0",
-      "keywords": ["looker", "lookml", "omni", "looker-migration", "bi-migration", "semantic-layer", "erd", "data-lineage", "materialization"],
+      "keywords": ["looker", "lookml", "omni", "looker-migration", "bi-migration", "semantic-layer", "erd", "data-lineage", "materialization", "dashboards", "omni-apps"],
       "category": "data"
     }
   ]
